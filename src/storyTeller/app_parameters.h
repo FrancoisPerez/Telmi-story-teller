@@ -24,6 +24,7 @@ static int app_parameters_sleepFadeSeconds = 30;
 static bool app_parameters_sleepTimerFinishEpisode = true;
 static bool app_parameters_autoOpenStories = false;
 static bool app_parameters_autoLockDuringPlayback = false;
+static bool app_parameters_storyAutoNextEpisode = false;
 
 #define APP_PARAMETERS_PATH "/mnt/SDCARD/Saves/.parameters"
 
@@ -125,6 +126,10 @@ bool parameters_getAutoLockDuringPlayback(void) {
     return app_parameters_autoLockDuringPlayback;
 }
 
+bool parameters_getStoryAutoNextEpisode(void) {
+    return app_parameters_storyAutoNextEpisode;
+}
+
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
     if (item != NULL && !cJSON_IsNull(item)) {
@@ -163,6 +168,7 @@ void parameters_init(void) {
         parameters_readBool(parameters, "sleepTimerFinishEpisode", &app_parameters_sleepTimerFinishEpisode);
         parameters_readBool(parameters, "autoOpenStories", &app_parameters_autoOpenStories);
         parameters_readBool(parameters, "autoLockDuringPlayback", &app_parameters_autoLockDuringPlayback);
+        parameters_readBool(parameters, "storyAutoNextEpisode", &app_parameters_storyAutoNextEpisode);
         cJSON_Delete(parameters);
     }
 }

@@ -89,6 +89,9 @@ static int storyVolumeBaseline = -1; // -1 => baseline not captured (no active s
 static long int storySleepTimerEnd = 0; // 0 = timer disabled
 static bool storySleepPendingEnd = false;
 
+static bool storyAutoNextPending = false;
+static long int storyAutoNextTriggerTime = 0;
+
 static void (*callback_stories_autoplay)(void);
 
 static void (*callback_stories_nightMode)(void);
@@ -1172,6 +1175,7 @@ void stories_title_tiles(void) {
 
 void stories_title(void) {
     applock_autoUnlockIfAuto();
+    storyAutoNextPending = false;
     if (storiesCount == 0) {
         video_displayImage(SYSTEM_RESOURCES, "noStory.png");
         return;
@@ -1329,6 +1333,7 @@ void stories_rewind(double time) {
 }
 
 void stories_next(void) {
+    storyAutoNextPending = false;
     if (storiesCount == 0) {
         return;
     }
@@ -1346,6 +1351,7 @@ void stories_next(void) {
 }
 
 void stories_previous(void) {
+    storyAutoNextPending = false;
     if (storiesCount == 0) {
         return;
     }
@@ -1372,6 +1378,7 @@ void stories_forceRefreshScreen(void) {
 }
 
 void stories_menu(void) {
+    storyAutoNextPending = false;
     if (storiesCount == 0 || storiesNightModePlaying) {
         return;
     }
@@ -1389,6 +1396,7 @@ void stories_menu(void) {
 }
 
 void stories_ok() {
+    storyAutoNextPending = false;
     if (storiesCount == 0) {
         return;
     }
@@ -1424,8 +1432,35 @@ void stories_autoplay(void) {
         autosleep_forceSleep();
         return;
     }
+
+    bool shouldAutoNext = false;
+    if (parameters_getStoryAutoNextEpisode() &&
+        !storiesNightModeEnabled &&
+        !hasInventory &&
+        !storyScreenEnabled &&
+        storyAutoplay &&
+        !storyOkAction) {
+        cJSON *stageNode = stories_getStage();
+        if (stageNode != NULL) {
+            cJSON *okTrans = cJSON_GetObjectItem(stageNode, "ok");
+            int nextIndex = 0;
+            if (okTrans != NULL && json_getInt(okTrans, "index", &nextIndex) && nextIndex > 0) {
+                shouldAutoNext = true;
+            }
+        }
+    }
+
     storyOkAction = true;
     stories_ok();
+
+    if (shouldAutoNext && storyActionKey[0] != '\0' && !storyAutoplay && storyScreenEnabled) {
+        cJSON *menuStage = stories_getStage();
+        cJSON *menuOk = menuStage != NULL ? cJSON_GetObjectItem(menuStage, "ok") : NULL;
+        if (menuOk != NULL && !cJSON_IsNull(menuOk)) {
+            storyAutoNextPending = true;
+            storyAutoNextTriggerTime = get_time() + 2;
+        }
+    }
 }
 
 
@@ -1451,6 +1486,7 @@ void stories_pause(void) {
 }
 
 bool stories_home(void) {
+    storyAutoNextPending = false;
     if (storiesCount == 0) {
         stories_nightMode_reset();
         return true;
@@ -1486,6 +1522,7 @@ void stories_reset(void) {
     stories_volumeOffset_track();
     stories_volumeOffset_restore();
     stories_sleepTimer_clear();
+    storyAutoNextPending = false;
     callback_stories_audio_hook = NULL;
     storyAutoplay = false;
     storyOkAction = true;
@@ -1522,6 +1559,11 @@ bool stories_callCallback(void) {
 void stories_update(void) {
     stories_volumeOffset_track();
     if (stories_sleepTimer_check()) {
+        return;
+    }
+    if (storyAutoNextPending && (audio_isFinished() || get_time() >= storyAutoNextTriggerTime)) {
+        storyAutoNextPending = false;
+        stories_ok();
         return;
     }
     if (!stories_callCallback()) {
