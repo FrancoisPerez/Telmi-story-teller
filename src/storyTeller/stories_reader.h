@@ -1270,6 +1270,21 @@ void stories_jumpCategory(int direction) {
     stories_title();
 }
 
+bool stories_canClearCurrentSave(void) {
+    return storiesCount > 0 && storyActionKey[0] == '\0' && !storiesNightModeEnabled && storiesHasSaveList[storyIndex];
+}
+
+void stories_clearCurrentSave(void) {
+    if (!stories_canClearCurrentSave()) {
+        return;
+    }
+    char jsonPath[STR_MAX];
+    sprintf(jsonPath, "%s%s", STORIES_SAVES, storiesList[storyIndex]);
+    remove(jsonPath);
+    storiesHasSaveList[storyIndex] = false;
+    stories_title();
+}
+
 void stories_up(void) {
     if (storiesCount == 0) {
         return;

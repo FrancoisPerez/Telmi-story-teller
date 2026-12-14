@@ -269,6 +269,16 @@ void app_nextPage(void) {
     }
 }
 
+bool app_canClearCurrentSave(void) {
+    return appOpened && appIndex == APP_STORIES && stories_canClearCurrentSave();
+}
+
+void app_clearCurrentSave(void) {
+    if (app_canClearCurrentSave()) {
+        stories_clearCurrentSave();
+    }
+}
+
 void app_onUserActivity(void) {
     if (!appOpened || !audio_isSleepFadeActive()) {
         return;
