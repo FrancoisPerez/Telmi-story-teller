@@ -18,6 +18,10 @@ static bool app_parameters_storyDisplayTiles = false;
 static bool app_parameters_storyDisableNightMode = false;
 static bool app_parameters_storyDisableTimeline = false;
 static bool app_parameters_musicDisableRepeatModes = false;
+static int app_parameters_storySleepTimerMinutes = 0;
+static int app_parameters_musicSleepTimerMinutes = 0;
+static int app_parameters_sleepFadeSeconds = 30;
+static bool app_parameters_sleepTimerFinishEpisode = true;
 
 #define APP_PARAMETERS_PATH "/mnt/SDCARD/Saves/.parameters"
 
@@ -95,6 +99,22 @@ bool parameters_getMusicDisableRepeatModes() {
     return app_parameters_musicDisableRepeatModes;
 }
 
+int parameters_getStorySleepTimerMinutes(void) {
+    return app_parameters_storySleepTimerMinutes;
+}
+
+int parameters_getMusicSleepTimerMinutes(void) {
+    return app_parameters_musicSleepTimerMinutes;
+}
+
+int parameters_getSleepFadeSeconds(void) {
+    return app_parameters_sleepFadeSeconds;
+}
+
+bool parameters_getSleepTimerFinishEpisode(void) {
+    return app_parameters_sleepTimerFinishEpisode;
+}
+
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
     if (item != NULL && !cJSON_IsNull(item)) {
@@ -117,6 +137,20 @@ void parameters_init(void) {
         parameters_readBool(parameters, "storyDisableNightMode", &app_parameters_storyDisableNightMode);
         parameters_readBool(parameters, "storyDisableTimeline", &app_parameters_storyDisableTimeline);
         parameters_readBool(parameters, "musicDisableRepeatModes", &app_parameters_musicDisableRepeatModes);
+
+        json_getInt(parameters, "storySleepTimerMinutes", &app_parameters_storySleepTimerMinutes);
+        if (app_parameters_storySleepTimerMinutes < 0) {
+            app_parameters_storySleepTimerMinutes = 0;
+        }
+        json_getInt(parameters, "musicSleepTimerMinutes", &app_parameters_musicSleepTimerMinutes);
+        if (app_parameters_musicSleepTimerMinutes < 0) {
+            app_parameters_musicSleepTimerMinutes = 0;
+        }
+        json_getInt(parameters, "sleepFadeSeconds", &app_parameters_sleepFadeSeconds);
+        if (app_parameters_sleepFadeSeconds < 0) {
+            app_parameters_sleepFadeSeconds = 0;
+        }
+        parameters_readBool(parameters, "sleepTimerFinishEpisode", &app_parameters_sleepTimerFinishEpisode);
         cJSON_Delete(parameters);
     }
 }
