@@ -444,6 +444,7 @@ void stories_nightMode_reset(void) {
     storiesNightModeIndex = 0;
     parameters_setNightModeActive(false);
     stories_sleepTimer_clear();
+    applock_autoUnlockIfAuto();
     for (int i = 0; i < MAX_STORIES_NIGHT_MODE; ++i) {
         storiesNightModePlaylist[i][0] = '\0';
     }
@@ -499,6 +500,9 @@ void stories_nightMode_resume(void) {
     storyShowTimeline = !parameters_getStoryDisableTimeline();
     storiesNightModeCurrentAudio[0] = '\0';
     stories_nightMode_play();
+    if (parameters_getAutoLockDuringPlayback()) {
+        applock_autoLockSilent();
+    }
 }
 
 void stories_nightMode_start(void) {
@@ -523,6 +527,7 @@ void stories_nightMode_next(void) {
         storyShowTimeline = false;
         callback_stories_audio_hook = NULL;
         stories_sleepTimer_clear();
+        applock_autoUnlockIfAuto();
         autosleep_unlock(5, 5);
     }
 }
@@ -812,6 +817,9 @@ void stories_screenUpdate(void) {
             video_screenBlack();
             video_applyToVideo();
             display_setScreen(false);
+            if (parameters_getAutoLockDuringPlayback() && (storyAutoplay || storiesNightModePlaying) && !audio_isPaused()) {
+                applock_autoLockSilent();
+            }
             return;
         }
     }
@@ -905,6 +913,7 @@ void stories_readStage(void) {
     }
 
     if (isImageDefined) {
+        applock_autoUnlockIfAuto();
         display_setScreen(true);
         storyScreenEnabled = true;
         video_screenBlack();
@@ -920,6 +929,7 @@ void stories_readStage(void) {
     } else {
         storyScreenEnabled = false;
         if (storiesNightModeEnabled && storyAutoplay && !storyOkAction) {
+            applock_autoUnlockIfAuto();
             sprintf(storiesNightModeCurrentAudio, "%s%s", story_audio_path, cJSON_GetStringValue(audioJson));
             display_setScreen(true);
             video_screenBlack();
@@ -931,6 +941,9 @@ void stories_readStage(void) {
             video_displayBlackScreen();
             if (!applock_isLockRecentlyChanged() && !applock_isUnlocking() && !app_volume_isShowed() && !app_brightness_isShowed()) {
                 display_setScreen(false);
+                if (parameters_getAutoLockDuringPlayback() && storyAutoplay) {
+                    applock_autoLockSilent();
+                }
             }
             if (storiesNightModeEnabled) {
                 storiesNightModeCurrentAudio[0] = '\0';
@@ -1158,6 +1171,7 @@ void stories_title_tiles(void) {
 }
 
 void stories_title(void) {
+    applock_autoUnlockIfAuto();
     if (storiesCount == 0) {
         video_displayImage(SYSTEM_RESOURCES, "noStory.png");
         return;
