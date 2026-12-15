@@ -218,6 +218,21 @@ int main(int argc, char *argv[]) {
 
                     if (isMenuPressed) {
                         switch (ev.code) {
+                            case HW_BTN_A:
+                                app_toggleFavorite();
+                                applock_stopTimer();
+                                menuPreventDefault = true;
+                                break;
+                            case HW_BTN_B:
+                                app_jumpNextFavorite();
+                                applock_stopTimer();
+                                menuPreventDefault = true;
+                                break;
+                            case HW_BTN_Y:
+                                app_jumpNextInProgress();
+                                applock_stopTimer();
+                                menuPreventDefault = true;
+                                break;
                             case HW_BTN_X:
                                 app_surprise();
                                 applock_stopTimer();

@@ -26,6 +26,8 @@
 #define STORIES_SAVES "/mnt/SDCARD/Saves/Stories/"
 #define STORIES_VOLUMES "/mnt/SDCARD/Saves/Stories/.volumes/"
 #define STORIES_LAST_FILE "/mnt/SDCARD/Saves/Stories/.last"
+#define STORIES_FAVORITES_FILE "/mnt/SDCARD/Saves/Stories/.favorites"
+#define STORIES_NIGHTMODE_FILE "/mnt/SDCARD/Saves/Stories/.nightmode_playlist"
 
 #define STORIES_DISPLAY_MODE_SINGLE 0
 #define STORIES_DISPLAY_MODE_TILES 1
@@ -58,6 +60,7 @@ static char storiesNightModeCurrentAudio[STR_MAX * 2] = {'\0'};
 
 static char **storiesList = NULL;
 static bool *storiesHasSaveList = NULL;
+static bool *storiesFavoriteList = NULL;
 static int storiesCount = 0;
 static int storyIndex = 0;
 static int *storiesCategoryStarts = NULL;
@@ -477,6 +480,61 @@ bool stories_sleepTimer_check(void) {
     return false;
 }
 
+static void stories_loadFavorites(void) {
+    if (storiesCount == 0 || storiesFavoriteList == NULL) {
+        return;
+    }
+    for (int i = 0; i < storiesCount; ++i) {
+        storiesFavoriteList[i] = false;
+    }
+    FILE *fp = fopen(STORIES_FAVORITES_FILE, "r");
+    if (fp == NULL) {
+        return;
+    }
+    char line[STR_MAX];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0) {
+            continue;
+        }
+        int idx = stories_getStoryIndex(line);
+        if (idx >= 0) {
+            storiesFavoriteList[idx] = true;
+        }
+    }
+    fclose(fp);
+}
+
+static void stories_saveFavorites(void) {
+    if (storiesCount == 0 || storiesFavoriteList == NULL || storiesList == NULL) {
+        return;
+    }
+    FILE *fp = fopen(STORIES_FAVORITES_FILE, "w");
+    if (fp == NULL) {
+        return;
+    }
+    for (int i = 0; i < storiesCount; ++i) {
+        if (storiesFavoriteList[i]) {
+            fprintf(fp, "%s\n", storiesList[i]);
+        }
+    }
+    fclose(fp);
+}
+
+static void stories_drawStarBadge(int bx, int by) {
+    // Purple badge backing + crisp 5-point gold star (100% font-independent)
+    video_drawRectangle(bx, by, 22, 22, 37, 16, 58);
+    video_drawRectangle(bx + 10, by + 3, 2, 16, 255, 181, 0);
+    video_drawRectangle(bx + 9, by + 6, 4, 10, 255, 181, 0);
+    video_drawRectangle(bx + 4, by + 8, 14, 3, 255, 181, 0);
+    video_drawRectangle(bx + 6, by + 11, 10, 3, 255, 181, 0);
+    video_drawRectangle(bx + 6, by + 14, 4, 4, 255, 181, 0);
+    video_drawRectangle(bx + 12, by + 14, 4, 4, 255, 181, 0);
+}
+
 void stories_nightMode_reset(void) {
     storiesNightModeEnabled = false;
     storiesNightModePlaying = false;
@@ -499,6 +557,48 @@ int stories_nightMode_count(void) {
     return MAX_STORIES_NIGHT_MODE;
 }
 
+static void stories_nightMode_saveRoutine(void) {
+    if (!parameters_getNightModeRememberPlaylist()) {
+        return;
+    }
+    int count = stories_nightMode_count();
+    if (count <= 0) {
+        return;
+    }
+    FILE *fp = fopen(STORIES_NIGHTMODE_FILE, "w");
+    if (fp == NULL) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        fprintf(fp, "%s\n", storiesNightModePlaylist[i]);
+    }
+    fclose(fp);
+}
+
+static void stories_nightMode_loadRoutine(void) {
+    if (!parameters_getNightModeRememberPlaylist() || stories_nightMode_count() > 0) {
+        return;
+    }
+    FILE *fp = fopen(STORIES_NIGHTMODE_FILE, "r");
+    if (fp == NULL) {
+        return;
+    }
+    char line[STR_MAX * 2];
+    int idx = 0;
+    while (idx < MAX_STORIES_NIGHT_MODE && fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len > 0 && exists(line)) {
+            strncpy(storiesNightModePlaylist[idx], line, sizeof(storiesNightModePlaylist[idx]) - 1);
+            storiesNightModePlaylist[idx][sizeof(storiesNightModePlaylist[idx]) - 1] = '\0';
+            idx++;
+        }
+    }
+    fclose(fp);
+}
+
 void stories_nightMode_screenDisplayCount(void) {
     char writePlaylist[STR_MAX];
     sprintf(writePlaylist, "%i", stories_nightMode_count());
@@ -519,6 +619,7 @@ bool stories_nightMode_addToPlaylist(void) {
         return true;
     }
     strcpy(storiesNightModePlaylist[stories_nightMode_count()], storiesNightModeCurrentAudio);
+    haptics_tap();
     return stories_nightMode_isFull();
 }
 
@@ -546,6 +647,7 @@ void stories_nightMode_resume(void) {
 }
 
 void stories_nightMode_start(void) {
+    stories_nightMode_saveRoutine();
     storyAutoplay = false;
     storiesNightModeIndex = 0;
     storyTime = 0;
@@ -1177,6 +1279,9 @@ void stories_title_single(void) {
     if (!storiesNightModeEnabled && storiesHasSaveList[storyIndex]) {
         video_screenAddImage(SYSTEM_RESOURCES, "storytellerResumeStory.png", 15, 15, 48);
     }
+    if (storiesFavoriteList != NULL && storiesFavoriteList[storyIndex]) {
+        stories_drawStarBadge(603, 35);
+    }
     video_applyToVideo();
 }
 
@@ -1199,6 +1304,9 @@ void stories_title_tile(int base, int pos) {
     video_screenAddImage(story_path, "title.png", x, y, 171);
     if (!storiesNightModeEnabled && storiesHasSaveList[sIndex]) {
         video_screenAddImage(SYSTEM_RESOURCES, "storytellerResumeStory.png", x + 5, y + 5, 48);
+    }
+    if (storiesFavoriteList != NULL && storiesFavoriteList[sIndex]) {
+        stories_drawStarBadge(x + 171 - 26, y + 4);
     }
 }
 
@@ -1345,6 +1453,46 @@ void stories_clearCurrentSave(void) {
     storiesHasSaveList[storyIndex] = false;
     haptics_confirm();
     stories_title();
+}
+
+void stories_toggleFavorite(void) {
+    if (storiesCount == 0 || storiesFavoriteList == NULL || storyAutoplay || storyActionKey[0] != '\0' || storiesNightModePlaying) {
+        return;
+    }
+    storiesFavoriteList[storyIndex] = !storiesFavoriteList[storyIndex];
+    stories_saveFavorites();
+    haptics_tap();
+    stories_title();
+}
+
+void stories_jumpNextFavorite(void) {
+    if (storiesCount <= 1 || storiesFavoriteList == NULL || storyAutoplay || storyActionKey[0] != '\0' || storiesNightModePlaying) {
+        return;
+    }
+    for (int step = 1; step <= storiesCount; ++step) {
+        int idx = (storyIndex + step) % storiesCount;
+        if (storiesFavoriteList[idx]) {
+            storyIndex = idx;
+            haptics_tap();
+            stories_title();
+            return;
+        }
+    }
+}
+
+void stories_jumpNextInProgress(void) {
+    if (storiesCount <= 1 || storiesHasSaveList == NULL || storyAutoplay || storyActionKey[0] != '\0' || storiesNightModeEnabled) {
+        return;
+    }
+    for (int step = 1; step <= storiesCount; ++step) {
+        int idx = (storyIndex + step) % storiesCount;
+        if (storiesHasSaveList[idx]) {
+            storyIndex = idx;
+            haptics_tap();
+            stories_title();
+            return;
+        }
+    }
 }
 
 void stories_pickRandom(void) {
@@ -1681,6 +1829,7 @@ void stories_init(void) {
     storiesCount = i;
     storiesList = (char **) malloc(storiesCount * sizeof(char *));
     storiesHasSaveList = (bool *) malloc(storiesCount * sizeof(bool));
+    storiesFavoriteList = (bool *) malloc(storiesCount * sizeof(bool));
 
     if(storiesCount == 0) {
         closedir(d);
@@ -1703,7 +1852,9 @@ void stories_init(void) {
 
     for (int j = 0; j < storiesCount; ++j) {
         storiesHasSaveList[j] = false;
+        storiesFavoriteList[j] = false;
     }
+    stories_loadFavorites();
 
     d = opendir(STORIES_SAVES);
     if (d != NULL) {
@@ -1734,6 +1885,7 @@ void stories_initNightMode(void) {
     storiesNightModeEnabled = true;
     parameters_setNightModeActive(true);
     app_volume_enforceCap();
+    stories_nightMode_loadRoutine();
     stories_init();
 }
 

@@ -323,6 +323,24 @@ void app_surprise(void) {
     }
 }
 
+void app_toggleFavorite(void) {
+    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+        stories_toggleFavorite();
+    }
+}
+
+void app_jumpNextFavorite(void) {
+    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+        stories_jumpNextFavorite();
+    }
+}
+
+void app_jumpNextInProgress(void) {
+    if (appOpened && appIndex == APP_STORIES) {
+        stories_jumpNextInProgress();
+    }
+}
+
 void app_init(void) {
     cJSON *savedState = json_load(APP_SAVEFILE);
     bool hasSaved = json_getInt(savedState, "app", &appIndex);
