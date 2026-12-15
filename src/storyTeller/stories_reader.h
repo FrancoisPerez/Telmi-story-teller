@@ -840,6 +840,21 @@ void stories_drawTimeline(bool forceDraw) {
         sprintf(strNightModeCount, "%i / %i", storiesNightModeIndex + 1, stories_nightMode_count());
         video_screenWriteFont(strNightModeCount, fontRegular20, colorWhite, 298, 244, SDL_ALIGN_RIGHT);
     }
+    if (storySleepTimerEnd > 0) {
+        char strSleep[20];
+        if (storySleepPendingEnd) {
+            strcpy(strSleep, "ZZZ end");
+        } else {
+            long int remSec = storySleepTimerEnd - get_time();
+            if (remSec <= 0) {
+                strcpy(strSleep, "ZZZ <1m");
+            } else {
+                long int remMin = (remSec + 59) / 60;
+                snprintf(strSleep, sizeof(strSleep), "ZZZ %ldm", remMin);
+            }
+        }
+        video_screenWriteFont(strSleep, fontRegular16, colorOrange, 515, 2, SDL_ALIGN_RIGHT);
+    }
     stories_inventory_screenDraw();
     video_applyToVideo();
 }
@@ -1332,6 +1347,19 @@ void stories_clearCurrentSave(void) {
     stories_title();
 }
 
+void stories_pickRandom(void) {
+    if (storiesCount <= 1 || storyAutoplay || storyActionKey[0] != '\0' || storiesNightModePlaying) {
+        return;
+    }
+    int nextIdx = rand() % storiesCount;
+    if (nextIdx == storyIndex) {
+        nextIdx = (nextIdx + 1) % storiesCount;
+    }
+    storyIndex = nextIdx;
+    haptics_tap();
+    stories_title();
+}
+
 void stories_up(void) {
     if (storiesCount == 0) {
         return;
@@ -1382,7 +1410,7 @@ void stories_next(void) {
     }
 
     if (storyAutoplay || storiesNightModePlaying) {
-        stories_rewind(10);
+        stories_rewind((double) time_adaptiveSeekStep(1));
         stories_showTimeline();
     } else {
         if (storyActionKey[0] == '\0') {
@@ -1400,7 +1428,7 @@ void stories_previous(void) {
     }
 
     if (storyAutoplay || storiesNightModePlaying) {
-        stories_rewind(-10);
+        stories_rewind((double) time_adaptiveSeekStep(-1));
         stories_showTimeline();
     } else {
         if (storyActionKey[0] == '\0') {

@@ -317,6 +317,12 @@ void app_pauseIfPlaying(void) {
     }
 }
 
+void app_surprise(void) {
+    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+        stories_pickRandom();
+    }
+}
+
 void app_init(void) {
     cJSON *savedState = json_load(APP_SAVEFILE);
     bool hasSaved = json_getInt(savedState, "app", &appIndex);

@@ -204,13 +204,13 @@ int main(int argc, char *argv[]) {
                         }
                         case HW_BTN_A:
                         case HW_BTN_B:
-                            if (time_wait()) {
+                            if (!isMenuPressed && time_wait()) {
                                 app_ok();
                             }
                             break;
                         case HW_BTN_Y:
                         case HW_BTN_X:
-                            if (time_wait()) {
+                            if (!isMenuPressed && time_wait()) {
                                 app_home();
                             }
                             break;
@@ -218,6 +218,11 @@ int main(int argc, char *argv[]) {
 
                     if (isMenuPressed) {
                         switch (ev.code) {
+                            case HW_BTN_X:
+                                app_surprise();
+                                applock_stopTimer();
+                                menuPreventDefault = true;
+                                break;
                             case HW_BTN_L2:
                             case HW_BTN_VOLUME_DOWN:
                                 forceRefreshScreen = app_brightness_down();

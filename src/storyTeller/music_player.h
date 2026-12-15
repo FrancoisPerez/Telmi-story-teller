@@ -251,6 +251,17 @@ void musicplayer_interfaceplayer_drawInterface(bool forceDraw) {
     musicplayer_interfaceplayer_drawSideMusic(-1, 83);
     musicplayer_interfaceplayer_drawSideMusic(1, 314);
     musicplayer_interfaceplayer_drawSideMusic(2, 397);
+    if (musicPlayerSleepTimerEnd > 0) {
+        char strSleep[20];
+        long int remSec = musicPlayerSleepTimerEnd - get_time();
+        if (remSec <= 0) {
+            strcpy(strSleep, "ZZZ <1m");
+        } else {
+            long int remMin = (remSec + 59) / 60;
+            snprintf(strSleep, sizeof(strSleep), "ZZZ %ldm", remMin);
+        }
+        video_screenWriteFont(strSleep, fontRegular16, colorOrange, 515, 2, SDL_ALIGN_RIGHT);
+    }
     video_applyToVideo();
 }
 
@@ -485,7 +496,7 @@ void musicplayer_next(void) {
     }
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
-        musicplayer_rewind(10);
+        musicplayer_rewind(time_adaptiveSeekStep(1));
     } else {
         musicplayer_changeAlbum(1);
     }
@@ -497,7 +508,7 @@ void musicplayer_previous(void) {
     }
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
-        musicplayer_rewind(-10);
+        musicplayer_rewind(time_adaptiveSeekStep(-1));
     } else {
         musicplayer_changeAlbum(-1);
     }
