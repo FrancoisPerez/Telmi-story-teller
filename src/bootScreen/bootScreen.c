@@ -68,13 +68,16 @@ int main(int argc, char *argv[])
     SDL_Color color = {255, 255, 255};
 
     if (show_version) {
-        const char *version_str = file_read("/mnt/SDCARD/.tmp_update/telmiVersion/version.txt");
-        if (strlen(version_str) > 0) {
-            SDL_Surface *version = TTF_RenderUTF8_Blended(font, version_str, color);
-            if (version) {
-                SDL_BlitSurface(version, NULL, screen, &(SDL_Rect){20, 450 - version->h / 2});
-                SDL_FreeSurface(version);
+        char *version_str = file_read("/mnt/SDCARD/.tmp_update/telmiVersion/version.txt");
+        if (version_str != NULL) {
+            if (strlen(version_str) > 0) {
+                SDL_Surface *version = TTF_RenderUTF8_Blended(font, version_str, color);
+                if (version) {
+                    SDL_BlitSurface(version, NULL, screen, &(SDL_Rect){20, 450 - version->h / 2});
+                    SDL_FreeSurface(version);
+                }
             }
+            free(version_str);
         }
     }
 
@@ -91,7 +94,8 @@ int main(int argc, char *argv[])
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
 
-    SDL_Delay(500);
+    bool is_boot = (argc > 1 && strcmp(argv[1], "Boot") == 0);
+    SDL_Delay(is_boot ? 100 : 500);
 
     if (argc > 1 && strcmp(argv[1], "Boot") != 0)
         temp_flag_set(".offOrder", false);

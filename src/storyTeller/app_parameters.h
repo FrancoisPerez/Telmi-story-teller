@@ -29,6 +29,7 @@ static bool app_parameters_autoLockDuringPlayback = false;
 static bool app_parameters_storyAutoNextEpisode = false;
 static int app_parameters_storyResumeRewindSeconds = 5;
 static int app_parameters_lowBatteryShutdownPercent = 3;
+static bool app_parameters_hapticFeedback = true;
 
 #define APP_PARAMETERS_PATH "/mnt/SDCARD/Saves/.parameters"
 
@@ -155,6 +156,10 @@ int parameters_getLowBatteryShutdownPercent(void) {
     return app_parameters_lowBatteryShutdownPercent;
 }
 
+bool parameters_getHapticFeedback(void) {
+    return app_parameters_hapticFeedback;
+}
+
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
     if (item != NULL && !cJSON_IsNull(item)) {
@@ -207,6 +212,7 @@ void parameters_init(void) {
         } else if (app_parameters_lowBatteryShutdownPercent > 20) {
             app_parameters_lowBatteryShutdownPercent = 20;
         }
+        parameters_readBool(parameters, "hapticFeedback", &app_parameters_hapticFeedback);
         cJSON_Delete(parameters);
     }
 }

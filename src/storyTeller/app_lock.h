@@ -2,6 +2,7 @@
 #define STORYTELLER_APP_LOCK__
 
 #include "./time_helper.h"
+#include "./app_haptics.h"
 
 static bool app_lock_IsLocked = false;
 static bool app_lock_IsRecentlyUnlocked = false;
@@ -40,6 +41,7 @@ bool applock_lock(void) {
     app_lock_IsLocked = true;
     app_lock_autoEngaged = false;
     app_lock_ChangedTimer = get_time();
+    haptics_confirm();
     return true;
 }
 
@@ -54,6 +56,7 @@ bool applock_unlock(void) {
     applock_stopTimer();
     app_lock_IsRecentlyUnlocked = true;
     app_lock_ChangedTimer = get_time();
+    haptics_confirm();
     return true;
 }
 

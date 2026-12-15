@@ -1328,6 +1328,7 @@ void stories_clearCurrentSave(void) {
     sprintf(jsonPath, "%s%s", STORIES_SAVES, storiesList[storyIndex]);
     remove(jsonPath);
     storiesHasSaveList[storyIndex] = false;
+    haptics_confirm();
     stories_title();
 }
 

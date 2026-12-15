@@ -47,8 +47,6 @@ main() {
         is_charging=$([ $(($axp_status & 0x4)) -eq 4 ] && echo 1 || echo 0)
     fi
 
-    sync
-
     # Show charging animation
     if [ $is_charging -eq 1 ]; then
         cd $sysdir
@@ -229,7 +227,7 @@ get_screen_resolution() {
             break
         fi
         attempt=$((attempt + 1))
-        sleep 0.5
+        sleep 0.1
     done
 
     if [ "$screen_resolution" = "752x560" ] && [ "$(/etc/fw_printenv miyoo_version | cut -d'=' -f2)" -ge "202310271401" ]; then

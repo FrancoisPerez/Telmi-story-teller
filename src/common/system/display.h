@@ -54,7 +54,7 @@ void display_getResolution(void) {
 //    Save/Clear Display area
 //
 void display_save(void) {
-    if (savebuf) {
+    if (savebuf || fb_addr == NULL) {
         return;
     }
 
@@ -80,7 +80,7 @@ void display_save(void) {
 //
 void display_restore(void) {
     // Restore display area
-    if (savebuf) {
+    if (savebuf && fb_addr != NULL) {
         uint32_t i, ofss, ofsd;
         ofss = ofsd = 0;
         for (i = DISPLAY_HEIGHT; i > 0;

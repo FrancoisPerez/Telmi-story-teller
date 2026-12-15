@@ -20,7 +20,9 @@
 #include "./sdl_helper.h"
 #include "./app_selector.h"
 #include "./app_parameters.h"
+#include "./app_haptics.h"
 #include "./headphone.h"
+#include "./hall_sensor.h"
 
 // for ev.value
 #define RELEASED 0
@@ -54,7 +56,9 @@ int main(int argc, char *argv[]) {
         writeLog("storyTeller", msg);
     }
     parameters_init();
+    haptics_init();
     headphone_init();
+    hall_init();
     settings_setVolume(parameters_getAudioVolumeValidation(parameters_getAudioVolumeStartup()), true);
     settings_setBrightness(parameters_getScreenBrightnessStartup(), true, false);
 
@@ -94,6 +98,22 @@ int main(int argc, char *argv[]) {
         audio_syncPowerState();
         if (headphone_check()) {
             app_pauseIfPlaying();
+        }
+        int hallEvent = hall_check();
+        if (hallEvent == HALL_EVENT_CLOSED) {
+            if (display_enabled) {
+                display_setScreen(false);
+            }
+            if (parameters_getAutoLockDuringPlayback() && audio_isPlaying() && !audio_isPaused()) {
+                applock_autoLockSilent();
+            }
+        } else if (hallEvent == HALL_EVENT_OPENED) {
+            autosleep_keepAwake();
+            if (!audio_isPlaying() || audio_isPaused()) {
+                applock_autoUnlockIfAuto();
+            }
+            display_setScreen(true);
+            forceRefreshScreen = true;
         }
 
         int pollTimeoutMs = display_enabled ? 20 : 50;
