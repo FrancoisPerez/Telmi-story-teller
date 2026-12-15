@@ -175,6 +175,19 @@ init_system() {
     echo 1 > /sys/class/pwm/pwmchip0/pwm0/enable
 
     get_screen_resolution
+    disable_wifi
+}
+
+disable_wifi() {
+    killall -9 wpa_supplicant udhcpc 2> /dev/null
+    if [ -d /sys/class/net/wlan0 ]; then
+        ifconfig wlan0 down 2> /dev/null
+    fi
+    for mod in 8188fu 8821cs rtl8188fu; do
+        if grep -q "^${mod} " /proc/modules 2> /dev/null; then
+            rmmod "$mod" 2> /dev/null
+        fi
+    done
 }
 
 load_settings() {
