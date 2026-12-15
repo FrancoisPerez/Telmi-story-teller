@@ -25,6 +25,7 @@
 #define STORIES_RESOURCES "/mnt/SDCARD/Stories/"
 #define STORIES_SAVES "/mnt/SDCARD/Saves/Stories/"
 #define STORIES_VOLUMES "/mnt/SDCARD/Saves/Stories/.volumes/"
+#define STORIES_LAST_FILE "/mnt/SDCARD/Saves/Stories/.last"
 
 #define STORIES_DISPLAY_MODE_SINGLE 0
 #define STORIES_DISPLAY_MODE_TILES 1
@@ -280,6 +281,31 @@ void stories_saveCurrentSession(void) {
     sprintf(jsonPath, "%s%s", STORIES_SAVES, storiesList[storyIndex]);
     storiesHasSaveList[storyIndex] = true;
     stories_saveSession(jsonPath);
+}
+
+static void stories_saveLastSelected(void) {
+    if (storiesCount == 0 || storiesList == NULL || storyIndex < 0 || storyIndex >= storiesCount) {
+        return;
+    }
+    file_save(STORIES_LAST_FILE, "{\"storyPath\":\"%s\"}", storiesList[storyIndex]);
+}
+
+static void stories_loadLastSelected(void) {
+    if (storiesCount == 0 || storiesList == NULL) {
+        return;
+    }
+    cJSON *json = json_load(STORIES_LAST_FILE);
+    if (json == NULL) {
+        return;
+    }
+    char lastPath[STR_MAX] = "";
+    if (json_getString(json, "storyPath", lastPath)) {
+        int idx = stories_getStoryIndex(lastPath);
+        if (idx >= 0) {
+            storyIndex = idx;
+        }
+    }
+    cJSON_Delete(json);
 }
 
 void stories_loadCurrentSession() {
@@ -1068,6 +1094,7 @@ void stories_load(void) {
     }
 
     stories_loadCurrentSession();
+    stories_saveLastSelected();
 
     if (!storiesNightModeEnabled && storyVolumeBaseline < 0) {
         stories_volumeOffset_load();
@@ -1500,6 +1527,7 @@ bool stories_home(void) {
     }
 
     if (storyActionKey[0] == '\0' || storiesNightModePlaying) {
+        stories_saveLastSelected();
         callback_stories_audio_hook = NULL;
         audio_free_music();
         stories_nightMode_reset();
@@ -1522,6 +1550,7 @@ void stories_save(void) {
     }
     stories_volumeOffset_track();
     stories_volumeOffset_save();
+    stories_saveLastSelected();
     stories_saveSession(APP_SAVEFILE);
 }
 
@@ -1645,6 +1674,8 @@ void stories_init(void) {
         }
     }
     closedir(d);
+
+    stories_loadLastSelected();
 
     if (stories_loadSession(APP_SAVEFILE)) {
         if (storiesNightModeEnabled) {
