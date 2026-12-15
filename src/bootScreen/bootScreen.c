@@ -68,7 +68,7 @@ int main(int argc, char *argv[])
     SDL_Color color = {255, 255, 255};
 
     if (show_version) {
-        char *version_str = file_read("/mnt/SDCARD/.tmp_update/telmiVersion/version.txt");
+        char *version_str = (char *) file_read("/mnt/SDCARD/.tmp_update/telmiVersion/version.txt");
         if (version_str != NULL) {
             if (strlen(version_str) > 0) {
                 SDL_Surface *version = TTF_RenderUTF8_Blended(font, version_str, color);
