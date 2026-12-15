@@ -25,6 +25,7 @@ static bool app_parameters_sleepTimerFinishEpisode = true;
 static bool app_parameters_autoOpenStories = false;
 static bool app_parameters_autoLockDuringPlayback = false;
 static bool app_parameters_storyAutoNextEpisode = false;
+static int app_parameters_storyResumeRewindSeconds = 5;
 
 #define APP_PARAMETERS_PATH "/mnt/SDCARD/Saves/.parameters"
 
@@ -130,6 +131,10 @@ bool parameters_getStoryAutoNextEpisode(void) {
     return app_parameters_storyAutoNextEpisode;
 }
 
+int parameters_getStoryResumeRewindSeconds(void) {
+    return app_parameters_storyResumeRewindSeconds;
+}
+
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
     if (item != NULL && !cJSON_IsNull(item)) {
@@ -169,6 +174,12 @@ void parameters_init(void) {
         parameters_readBool(parameters, "autoOpenStories", &app_parameters_autoOpenStories);
         parameters_readBool(parameters, "autoLockDuringPlayback", &app_parameters_autoLockDuringPlayback);
         parameters_readBool(parameters, "storyAutoNextEpisode", &app_parameters_storyAutoNextEpisode);
+        json_getInt(parameters, "storyResumeRewindSeconds", &app_parameters_storyResumeRewindSeconds);
+        if (app_parameters_storyResumeRewindSeconds < 0) {
+            app_parameters_storyResumeRewindSeconds = 0;
+        } else if (app_parameters_storyResumeRewindSeconds > 60) {
+            app_parameters_storyResumeRewindSeconds = 60;
+        }
         cJSON_Delete(parameters);
     }
 }
