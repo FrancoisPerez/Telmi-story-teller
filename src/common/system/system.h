@@ -15,6 +15,7 @@
 
 #define CPU_SCALING_MIN_FREQ CPU_DIR "scaling_min_freq"
 #define CPU_SCALING_GOVERNOR CPU_DIR "scaling_governor"
+#define CPU1_ONLINE "/sys/devices/system/cpu/cpu1/online"
 
 #define system_powersave_on() system_powersave(true)
 #define system_powersave_off() system_powersave(false)
@@ -42,6 +43,7 @@ void system_powersave(bool enabled)
     static bool powersave_active = false;
     static uint32_t saved_min_freq = 0;
     static char saved_governor[16] = "";
+    static int saved_cpu1_online = -1;
     FILE *fp;
 
     if (enabled == powersave_active) {
@@ -52,15 +54,23 @@ void system_powersave(bool enabled)
         // save values for restoring later
         saved_min_freq = 0;
         saved_governor[0] = '\0';
+        saved_cpu1_online = -1;
         file_get(fp, CPU_SCALING_MIN_FREQ, "%u", &saved_min_freq);
         file_get(fp, CPU_SCALING_GOVERNOR, "%15s", saved_governor);
+        file_get(fp, CPU1_ONLINE, "%d", &saved_cpu1_online);
         // set powersaving values
         file_put(fp, CPU_SCALING_MIN_FREQ, "%u", 0);
         file_put(fp, CPU_SCALING_GOVERNOR, "%s", "powersave");
+        if (saved_cpu1_online == 1) {
+            file_write(CPU1_ONLINE, "0", 1);
+        }
         powersave_active = true;
     }
     else {
         // restore
+        if (saved_cpu1_online == 1) {
+            file_write(CPU1_ONLINE, "1", 1);
+        }
         if (saved_min_freq > 0) {
             file_put(fp, CPU_SCALING_MIN_FREQ, "%u", saved_min_freq);
         }
