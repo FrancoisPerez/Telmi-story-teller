@@ -61,7 +61,7 @@ int main(int argc, char *argv[])
                 printf_debug(
                     "battery check: suspended = %d, perc = %d, warn = %d\n",
                     is_suspended, current_percentage, warn_at);
-                ticks = -1;
+                ticks = 0;
             }
 
             if (current_percentage != old_percentage) {
@@ -76,10 +76,10 @@ int main(int argc, char *argv[])
             }
         }
         else {
-            ticks = -1;
+            ticks = 0;
         }
-        ticks++;
-        sleep(1);
+        ticks += 5;
+        sleep(5);
     }
 
     return EXIT_SUCCESS;
