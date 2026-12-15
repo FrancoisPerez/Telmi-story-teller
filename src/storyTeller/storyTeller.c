@@ -56,6 +56,7 @@ int main(int argc, char *argv[]) {
         writeLog("storyTeller", msg);
     }
     parameters_init();
+    audio_setLoudnessBoost(parameters_getAudioLoudnessBoost());
     haptics_init();
     headphone_init();
     hall_init();

@@ -287,6 +287,7 @@ static float audioGainTarget = 1.0f;
 static float audioGainStep = 0.0f;
 static int audioFadeAction = AUDIO_FADE_NONE;
 static bool audioSleepFadeCompleted = false;
+static bool audioLoudnessBoostEnabled = false;
 static bool sdlAudioOpened = false;
 static bool sdlAudioPaused = true;
 
@@ -332,8 +333,25 @@ static void audio_setGainRampLocked(float target, int durationMs, int action) {
     }
 }
 
+static inline int16_t audio_softLimitSample(int16_t sample, float fadeGain) {
+    float x = (float) sample * (1.55f / 32768.0f);
+    float ax = (x < 0.0f) ? -x : x;
+    float y;
+    if (ax <= 0.65f) {
+        y = x;
+    } else {
+        float excess = ax - 0.65f;
+        float compressed = 0.65f + 0.33f * (excess / (excess + 0.33f));
+        y = (x < 0.0f) ? -compressed : compressed;
+    }
+    float out = y * fadeGain * 32767.0f;
+    if (out > 32767.0f) out = 32767.0f;
+    if (out < -32767.0f) out = -32767.0f;
+    return (int16_t) out;
+}
+
 static void audio_applyGainLocked(Uint8 *stream, size_t doneBytes, int totalLen) {
-    if (audioGainStep == 0.0f && audioGainCurrent >= 0.9999f && audioFadeAction == AUDIO_FADE_NONE) {
+    if (!audioLoudnessBoostEnabled && audioGainStep == 0.0f && audioGainCurrent >= 0.9999f && audioFadeAction == AUDIO_FADE_NONE) {
         return;
     }
     int16_t *samples = (int16_t *) stream;
@@ -343,8 +361,13 @@ static void audio_applyGainLocked(Uint8 *stream, size_t doneBytes, int totalLen)
         if (g < 0.0f) g = 0.0f;
         if (g > 1.0f) g = 1.0f;
         int idx = (int) (f * MP3_AUDIO_CHANNELS);
-        samples[idx] = (int16_t) ((float) samples[idx] * g);
-        samples[idx + 1] = (int16_t) ((float) samples[idx + 1] * g);
+        if (audioLoudnessBoostEnabled) {
+            samples[idx] = audio_softLimitSample(samples[idx], g);
+            samples[idx + 1] = audio_softLimitSample(samples[idx + 1], g);
+        } else {
+            samples[idx] = (int16_t) ((float) samples[idx] * g);
+            samples[idx + 1] = (int16_t) ((float) samples[idx + 1] * g);
+        }
 
         if (audioGainStep != 0.0f) {
             audioGainCurrent += audioGainStep;
@@ -551,6 +574,12 @@ void audio_resume(void) {
     if (canPlay) {
         audio_syncDevicePause(false);
     }
+}
+
+void audio_setLoudnessBoost(bool enabled) {
+    pthread_mutex_lock(&audioMutex);
+    audioLoudnessBoostEnabled = enabled;
+    pthread_mutex_unlock(&audioMutex);
 }
 
 void audio_syncPowerState(void) {
