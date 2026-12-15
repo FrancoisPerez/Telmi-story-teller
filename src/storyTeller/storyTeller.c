@@ -91,6 +91,7 @@ int main(int argc, char *argv[]) {
         forceRefreshScreen = app_brightness_checkDisplay() || forceRefreshScreen;
         app_volume_enforceCap();
         app_update();
+        audio_syncPowerState();
         if (headphone_check()) {
             app_pauseIfPlaying();
         }

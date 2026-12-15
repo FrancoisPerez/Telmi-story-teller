@@ -265,7 +265,7 @@ static void mp3_scanCache_set(const char *path, mpg123_handle *handle, double du
 
 #define MP3_AUDIO_SAMPLE_RATE 44100
 #define MP3_AUDIO_CHANNELS 2
-#define MP3_AUDIO_BUFFER_SAMPLES 4096
+#define MP3_AUDIO_BUFFER_SAMPLES 8192
 #define AUDIO_SMOOTH_FADE_MS 150
 
 #define AUDIO_FADE_NONE 0
@@ -287,6 +287,17 @@ static float audioGainTarget = 1.0f;
 static float audioGainStep = 0.0f;
 static int audioFadeAction = AUDIO_FADE_NONE;
 static bool audioSleepFadeCompleted = false;
+static bool sdlAudioOpened = false;
+static bool sdlAudioPaused = true;
+
+// Always called from the main thread OUTSIDE audioMutex to avoid AB-BA deadlocks with SDL audio lock.
+static void audio_syncDevicePause(bool shouldPause) {
+    if (!sdlAudioOpened || shouldPause == sdlAudioPaused) {
+        return;
+    }
+    SDL_PauseAudio(shouldPause ? 1 : 0);
+    sdlAudioPaused = shouldPause;
+}
 
 static void audio_setGainRampLocked(float target, int durationMs, int action) {
     if (target < 0.0f) target = 0.0f;
@@ -527,6 +538,7 @@ void audio_pauseImmediate(void) {
         audioFadeAction = AUDIO_FADE_NONE;
     }
     pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(true);
 }
 
 void audio_resume(void) {
@@ -534,7 +546,18 @@ void audio_resume(void) {
     isPaused = false;
     audioSleepFadeCompleted = false;
     audio_setGainRampLocked(1.0f, AUDIO_SMOOTH_FADE_MS, AUDIO_FADE_NONE);
+    bool canPlay = (mpg != NULL && !isFinished);
     pthread_mutex_unlock(&audioMutex);
+    if (canPlay) {
+        audio_syncDevicePause(false);
+    }
+}
+
+void audio_syncPowerState(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool shouldPause = (mpg == NULL) || isFinished || (isPaused && audioFadeAction == AUDIO_FADE_NONE);
+    pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(shouldPause);
 }
 
 void audio_startSleepFade(int fadeSeconds) {
@@ -581,6 +604,7 @@ void audio_free_music(void) {
     audio_closeLocked();
     musicDuration = 0.0;
     pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(true);
 }
 
 double audio_getDuration(void) {
@@ -616,6 +640,7 @@ void audio_play_path(char *soundPath, double position, bool askDuration) {
     if (position < 0.0) {
         position = 0.0;
     }
+    bool started = false;
     int fd = open(soundPath, O_RDONLY);
     if (fd >= 0) {
         int error = 0;
@@ -672,6 +697,7 @@ void audio_play_path(char *soundPath, double position, bool askDuration) {
                 audioGainCurrent = 0.0f;
                 audioSleepFadeCompleted = false;
                 audio_setGainRampLocked(1.0f, AUDIO_SMOOTH_FADE_MS, AUDIO_FADE_NONE);
+                started = true;
             } else {
                 writeLog("mp3_reader", "mpg123_open_fd failed");
                 mpg123_delete(handle);
@@ -687,6 +713,7 @@ void audio_play_path(char *soundPath, double position, bool askDuration) {
         writeLog("mp3_reader", "open failed");
     }
     pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(!started);
 }
 
 void audio_play(const char *dir, const char *name, double position, bool askDuration) {
@@ -709,15 +736,21 @@ void mp3_reader_init(void) {
     if (SDL_OpenAudio(&want, NULL) < 0) {
         writeLog("mp3_reader", "SDL_OpenAudio failed");
     } else {
-        SDL_PauseAudio(0);
+        sdlAudioOpened = true;
+        sdlAudioPaused = true;
+        SDL_PauseAudio(1);
     }
 }
 
 void mp3_reader_quit(void) {
+    audio_syncDevicePause(true);
     pthread_mutex_lock(&audioMutex);
     audio_closeLocked();
     pthread_mutex_unlock(&audioMutex);
-    SDL_CloseAudio();
+    if (sdlAudioOpened) {
+        SDL_CloseAudio();
+        sdlAudioOpened = false;
+    }
     mpg123_exit();
 }
 
