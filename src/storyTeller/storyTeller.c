@@ -55,7 +55,7 @@ int main(int argc, char *argv[]) {
     }
     parameters_init();
     headphone_init();
-    settings_setVolume(parameters_getAudioVolumeStartup(), true);
+    settings_setVolume(parameters_getAudioVolumeValidation(parameters_getAudioVolumeStartup()), true);
     settings_setBrightness(parameters_getScreenBrightnessStartup(), true, false);
 
     autosleep_init(parameters_getScreenOnInactivityTime(), parameters_getScreenOffInactivityTime());
@@ -91,7 +91,9 @@ int main(int argc, char *argv[]) {
         forceRefreshScreen = app_brightness_checkDisplay() || forceRefreshScreen;
         app_volume_enforceCap();
         app_update();
-        headphone_check();
+        if (headphone_check()) {
+            app_pauseIfPlaying();
+        }
 
         int pollTimeoutMs = display_enabled ? 20 : 50;
         if (poll(fds, 1, pollTimeoutMs) > 0) {

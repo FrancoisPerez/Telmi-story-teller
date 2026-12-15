@@ -7,6 +7,8 @@ static double app_parameters_audioVolumeStartup = 0.3;
 static double app_parameters_audioVolumeMax = 0.6;
 static double app_parameters_audioVolumeMaxNightMode = -1.0;
 static bool app_parameters_nightModeActive = false;
+static double app_parameters_audioVolumeMaxHeadphones = -1.0;
+static bool app_parameters_headphoneConnected = false;
 static double app_parameters_systemAudioVolumeMax = 25.0;
 static double app_parameters_screenBrightnessStartup = 0.3;
 static double app_parameters_screenBrightnessMax = 0.6;
@@ -42,12 +44,25 @@ int parameters_getAudioVolumeStartup() {
     return (int) (app_parameters_audioVolumeStartup * app_parameters_systemAudioVolumeMax + 0.5);
 }
 
+void parameters_setHeadphoneConnected(bool connected) {
+    app_parameters_headphoneConnected = connected;
+}
+
+bool parameters_isHeadphoneConnected(void) {
+    return app_parameters_headphoneConnected;
+}
+
 int parameters_getAudioVolumeMax() {
     double cap = app_parameters_audioVolumeMax;
     if (app_parameters_nightModeActive &&
         app_parameters_audioVolumeMaxNightMode >= 0.0 &&
         app_parameters_audioVolumeMaxNightMode < cap) {
         cap = app_parameters_audioVolumeMaxNightMode;
+    }
+    if (app_parameters_headphoneConnected &&
+        app_parameters_audioVolumeMaxHeadphones > 0.0 &&
+        app_parameters_audioVolumeMaxHeadphones < cap) {
+        cap = app_parameters_audioVolumeMaxHeadphones;
     }
     return (int) (cap * app_parameters_systemAudioVolumeMax + 0.5);
 }
@@ -153,6 +168,7 @@ void parameters_init(void) {
         json_getDouble(parameters, "audioVolumeStartup", &app_parameters_audioVolumeStartup);
         json_getDouble(parameters, "audioVolumeMax", &app_parameters_audioVolumeMax);
         json_getDouble(parameters, "audioVolumeMaxNightMode", &app_parameters_audioVolumeMaxNightMode);
+        json_getDouble(parameters, "audioVolumeMaxHeadphones", &app_parameters_audioVolumeMaxHeadphones);
         json_getDouble(parameters, "screenBrightnessStartup", &app_parameters_screenBrightnessStartup);
         json_getDouble(parameters, "screenBrightnessMax", &app_parameters_screenBrightnessMax);
         json_getInt(parameters, "screenOnInactivityTime", &app_parameters_screenOnInactivityTime);
