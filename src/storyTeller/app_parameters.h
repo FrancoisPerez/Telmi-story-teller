@@ -26,6 +26,7 @@ static bool app_parameters_autoOpenStories = false;
 static bool app_parameters_autoLockDuringPlayback = false;
 static bool app_parameters_storyAutoNextEpisode = false;
 static int app_parameters_storyResumeRewindSeconds = 5;
+static int app_parameters_lowBatteryShutdownPercent = 3;
 
 #define APP_PARAMETERS_PATH "/mnt/SDCARD/Saves/.parameters"
 
@@ -135,6 +136,10 @@ int parameters_getStoryResumeRewindSeconds(void) {
     return app_parameters_storyResumeRewindSeconds;
 }
 
+int parameters_getLowBatteryShutdownPercent(void) {
+    return app_parameters_lowBatteryShutdownPercent;
+}
+
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
     if (item != NULL && !cJSON_IsNull(item)) {
@@ -179,6 +184,12 @@ void parameters_init(void) {
             app_parameters_storyResumeRewindSeconds = 0;
         } else if (app_parameters_storyResumeRewindSeconds > 60) {
             app_parameters_storyResumeRewindSeconds = 60;
+        }
+        json_getInt(parameters, "lowBatteryShutdownPercent", &app_parameters_lowBatteryShutdownPercent);
+        if (app_parameters_lowBatteryShutdownPercent < 0) {
+            app_parameters_lowBatteryShutdownPercent = 0;
+        } else if (app_parameters_lowBatteryShutdownPercent > 20) {
+            app_parameters_lowBatteryShutdownPercent = 20;
         }
         cJSON_Delete(parameters);
     }
