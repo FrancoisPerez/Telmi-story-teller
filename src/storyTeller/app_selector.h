@@ -246,26 +246,46 @@ void app_save(void) {
 }
 
 void app_prevCategory(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+    if (!appOpened) {
+        return;
+    }
+    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
         stories_jumpCategory(-1);
+    } else if (appIndex == APP_MUSIC) {
+        musicplayer_jumpAlbum(-1);
     }
 }
 
 void app_nextCategory(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+    if (!appOpened) {
+        return;
+    }
+    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
         stories_jumpCategory(1);
+    } else if (appIndex == APP_MUSIC) {
+        musicplayer_jumpAlbum(1);
     }
 }
 
 void app_prevPage(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+    if (!appOpened) {
+        return;
+    }
+    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
         stories_jumpPage(-1);
+    } else if (appIndex == APP_MUSIC) {
+        musicplayer_jumpPage(-1);
     }
 }
 
 void app_nextPage(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+    if (!appOpened) {
+        return;
+    }
+    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
         stories_jumpPage(1);
+    } else if (appIndex == APP_MUSIC) {
+        musicplayer_jumpPage(1);
     }
 }
 
