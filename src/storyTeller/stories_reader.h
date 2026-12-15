@@ -229,6 +229,7 @@ bool stories_loadJsonSession(char *pathJson) {
             char storyPath[STR_MAX];
 
             if(!json_getString(savedState, "storyPath", storyPath)) {
+                cJSON_Delete(savedState);
                 return false;
             }
 
@@ -236,6 +237,7 @@ bool stories_loadJsonSession(char *pathJson) {
 
             if (storyIndex == -1) {
                 storyIndex = 0;
+                cJSON_Delete(savedState);
                 return false;
             }
 
@@ -263,8 +265,10 @@ bool stories_loadJsonSession(char *pathJson) {
                 storyTime = 0.0;
             }
         }
+        cJSON_Delete(savedState);
         return true;
     }
+    cJSON_Delete(savedState);
     return false;
 }
 bool stories_loadSession(char *pathJson) {
@@ -1108,6 +1112,10 @@ void stories_load(void) {
         stories_sleepTimer_arm();
     }
 
+    if (storyJson != NULL) {
+        cJSON_Delete(storyJson);
+        storyJson = NULL;
+    }
     char story_path[STR_MAX];
     sprintf(story_path, "%s%s/nodes.json", STORIES_RESOURCES, storiesList[storyIndex]);
     storyJson = json_load(story_path);
@@ -1578,7 +1586,7 @@ void stories_reset(void) {
         storyInventoryCountLength = -1;
     }
     if (storyJson != NULL) {
-        cJSON_free(storyJson);
+        cJSON_Delete(storyJson);
         storyJson = NULL;
     }
     stories_title();
