@@ -32,6 +32,7 @@ static int app_parameters_lowBatteryShutdownPercent = 3;
 static bool app_parameters_hapticFeedback = true;
 static bool app_parameters_audioLoudnessBoost = false;
 static bool app_parameters_nightModeRememberPlaylist = false;
+static bool app_parameters_uiAnimations = true;
 
 void parameters_resetDefaults(void) {
     app_parameters_audioVolumeStartup = 0.3;
@@ -63,6 +64,7 @@ void parameters_resetDefaults(void) {
     app_parameters_hapticFeedback = true;
     app_parameters_audioLoudnessBoost = false;
     app_parameters_nightModeRememberPlaylist = false;
+    app_parameters_uiAnimations = true;
 }
 
 void parameters_setNightModeActive(bool active) {
@@ -145,6 +147,7 @@ int parameters_getLowBatteryShutdownPercent(void) { return app_parameters_lowBat
 bool parameters_getHapticFeedback(void) { return app_parameters_hapticFeedback; }
 bool parameters_getAudioLoudnessBoost(void) { return app_parameters_audioLoudnessBoost; }
 bool parameters_getNightModeRememberPlaylist(void) { return app_parameters_nightModeRememberPlaylist; }
+bool parameters_getUiAnimations(void) { return app_parameters_uiAnimations; }
 
 static void parameters_readBool(cJSON *parameters, const char *key, bool *dest) {
     cJSON *item = cJSON_GetObjectItem(parameters, key);
@@ -195,6 +198,7 @@ void parameters_initFromPath(const char *path) {
         parameters_readBool(parameters, "hapticFeedback", &app_parameters_hapticFeedback);
         parameters_readBool(parameters, "audioLoudnessBoost", &app_parameters_audioLoudnessBoost);
         parameters_readBool(parameters, "nightModeRememberPlaylist", &app_parameters_nightModeRememberPlaylist);
+        parameters_readBool(parameters, "uiAnimations", &app_parameters_uiAnimations);
         cJSON_Delete(parameters);
     }
 }

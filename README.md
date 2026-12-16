@@ -50,6 +50,13 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 - **Opt-in auto-next episode** (`storyAutoNextEpisode`) with season-end stop guard (`ok.index > 0`).
 
 ### Library, Navigation & Child-Friendliness
+- **60fps Storybook Motion System (`uiAnimations`, enabled by default):**
+  - Smooth boot splash cross-fade into the first screen.
+  - Critically-damped iOS-style push/pop screen slides (with gentle 25% outgoing parallax & soft dim) and horizontal page slides.
+  - **iPadOS Book-Zoom** when opening/closing a story from the 9-tile grid (and switching between Album Grid & Music Player).
+  - **Live-retargeting spring focus frame** gliding fluidly across the 9-tile grid even when kids mash D-pad rapidly — never blocks or drops input.
+  - Smooth slide/fade HUD overlays (Volume/Brightness bars with eased level fill, Child Lock icon, gentle bedroom wake Timeline fade) + subtle rubber-band bounce / Child Lock wiggle with haptic ticks at true limits.
+  - Zero idle battery impact: runs at 60Hz VSync *only* during ~240ms active motion, then drops straight back to blocking `20ms`/`50ms` `poll()` sleep.
 - **Fast browsing:** `L1`/`R1` jumps categories (Stories) or albums (Music); `L2`/`R2` jumps full 9-tile pages.
 - **Favorites & Quick-Jumps (Story browser):**
   - `Menu + A` — Toggle ★ Favorite (persisted in `Saves/Stories/.favorites`, gold star badge on cover)
@@ -107,6 +114,7 @@ All new parameters are backwards-compatible with Telmi Sync. Omit any key to use
 | `autoLockDuringPlayback` | bool | `false` | Silently lock keys during screen-off playback; auto-unlock on menu. |
 | `nightModeRememberPlaylist` | bool | `false` | Remember and preload the last Night Mode bedtime playlist. |
 | `hapticFeedback` | bool | `true` | Subtle tactile vibration pulses on lock/unlock, favorite, clear save. |
+| `uiAnimations` | bool | `true` | 60fps Storybook transitions, Book-Zoom, spring focus glide, and animated HUDs. |
 | `lowBatteryShutdownPercent` | int (`0–20`) | `3` | Graceful save & shutdown threshold (`0` = disabled). |
 
 ---
@@ -124,7 +132,7 @@ Extract `TelmiOS_v1.10.4+unleashed.zip` to the root of a FAT32-formatted SD card
 # Cross-compile Miyoo Mini ARM binaries & release zips
 docker run --rm --platform linux/amd64 -v "$(pwd):/root/workspace" aemiii91/miyoomini-toolchain:latest bash -lc 'cd /root/workspace && make release'
 
-# Run headless C unit tests directly against the modular .c sources (8 suites, -Wall -Wextra -Werror)
+# Run headless C unit tests directly against the modular .c sources (9 suites, -Wall -Wextra -Werror)
 make test-unit
 
 # Build & launch the Linux desktop SDL2 simulator (requires libsdl2*-dev + libmpg123-dev)

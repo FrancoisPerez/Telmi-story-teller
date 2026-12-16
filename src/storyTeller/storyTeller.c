@@ -28,6 +28,7 @@ int main(int argc, char *argv[]) {
     hal_settings_init();
     hal_hw_initModel();
     parameters_init();
+    video_anim_setEnabled(parameters_getUiAnimations());
     audio_setLoudnessBoost(parameters_getAudioLoudnessBoost());
     hal_haptics_init();
     hal_headphone_init();
@@ -65,6 +66,7 @@ int main(int argc, char *argv[]) {
         forceRefreshScreen = app_brightness_checkDisplay() || forceRefreshScreen;
         app_volume_enforceCap();
         app_update();
+        video_anim_tick();
         audio_syncPowerState();
 
         if (hal_headphone_checkDisconnect()) {
@@ -87,7 +89,7 @@ int main(int argc, char *argv[]) {
             forceRefreshScreen = true;
         }
 
-        int pollTimeoutMs = hal_display_isEnabled() ? 20 : 50;
+        int pollTimeoutMs = video_anim_isActive() ? 1 : (hal_display_isEnabled() ? 20 : 50);
         HalKeyEvent ev;
         if (hal_input_poll(pollTimeoutMs, &ev)) {
             if (ev.action == HAL_KEY_QUIT) {
@@ -128,6 +130,9 @@ int main(int argc, char *argv[]) {
                             isMenuPressed = false;
                             menuPreventDefault = false;
                             forceRefreshScreen = applock_stopTimer() || forceRefreshScreen;
+                        } else if (hal_display_isEnabled()) {
+                            video_anim_triggerLockWiggle();
+                            hal_haptics_tap();
                         }
                         break;
                     }

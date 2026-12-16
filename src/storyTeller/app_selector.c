@@ -48,6 +48,26 @@ void app_forceRefreshScreen(void) {
     }
 }
 
+static void app_openSelected(bool isBoot) {
+    appOpened = true;
+    if (isBoot) {
+        video_anim_prepareTransition(UI_TRANS_CROSSFADE, 260);
+    } else {
+        video_anim_prepareTransition(UI_TRANS_PUSH, 240);
+    }
+    switch (appIndex) {
+        case APP_STORIES:
+            stories_init();
+            break;
+        case APP_NIGHTMODE:
+            stories_initNightMode();
+            break;
+        case APP_MUSIC:
+            musicplayer_init();
+            break;
+    }
+}
+
 void app_previous(void) {
     if (appOpened) {
         switch (appIndex) {
@@ -64,6 +84,7 @@ void app_previous(void) {
         if (appIndex == APP_NIGHTMODE && parameters_getStoryDisableNightMode()) {
             appIndex--;
         }
+        video_anim_prepareTransition(UI_TRANS_SLIDE_RIGHT, 220);
         app_refreshScreen();
     }
 }
@@ -84,6 +105,7 @@ void app_next(void) {
         if (appIndex == APP_NIGHTMODE && parameters_getStoryDisableNightMode()) {
             appIndex++;
         }
+        video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 220);
         app_refreshScreen();
     }
 }
@@ -132,18 +154,7 @@ void app_ok(void) {
                 break;
         }
     } else {
-        appOpened = true;
-        switch (appIndex) {
-            case APP_STORIES:
-                stories_init();
-                break;
-            case APP_NIGHTMODE:
-                stories_initNightMode();
-                break;
-            case APP_MUSIC:
-                musicplayer_init();
-                break;
-        }
+        app_openSelected(false);
     }
 }
 
@@ -180,12 +191,14 @@ void app_home(void) {
         case APP_NIGHTMODE:
             if (stories_home()) {
                 appOpened = false;
+                video_anim_prepareTransition(UI_TRANS_POP, 240);
                 app_refreshScreen();
             }
             break;
         case APP_MUSIC:
             if (musicplayer_home()) {
                 appOpened = false;
+                video_anim_prepareTransition(UI_TRANS_POP, 240);
                 app_refreshScreen();
             }
             break;
@@ -313,11 +326,12 @@ void app_init(void) {
         cJSON_Delete(savedState);
     }
     if (hasSaved) {
-        app_ok();
+        app_openSelected(true);
     } else if (parameters_getAutoOpenStories()) {
         appIndex = APP_STORIES;
-        app_ok();
+        app_openSelected(true);
     } else {
+        video_anim_prepareTransition(UI_TRANS_CROSSFADE, 260);
         app_refreshScreen();
     }
 }

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "nodes_index.h"
 #include "thumb_cache.h"
 #include "time_util.h"
+#include "ui_anim.h"
 #include "cjson/cJSON.h"
 
 static void test_hal_paths(void) {
@@ -214,12 +216,14 @@ static void test_parameters(void) {
         "\"lowBatteryShutdownPercent\": -5,"
         "\"audioLoudnessBoost\": true,"
         "\"nightModeRememberPlaylist\": true,"
-        "\"hapticFeedback\": false"
+        "\"hapticFeedback\": false,"
+        "\"uiAnimations\": false"
         "}"
     );
     fclose(fp);
 
     parameters_resetDefaults();
+    assert(parameters_getUiAnimations());
     parameters_initFromPath(pFile);
     assert(parameters_getAudioVolumeMax() == 15);
     parameters_setNightModeActive(true);
@@ -232,7 +236,81 @@ static void test_parameters(void) {
     assert(parameters_getAudioLoudnessBoost());
     assert(parameters_getNightModeRememberPlaylist());
     assert(!parameters_getHapticFeedback());
+    assert(!parameters_getUiAnimations());
     remove(pFile);
+}
+
+static void test_ui_anim(void) {
+    // 1. Easing monotonicity & bounds
+    assert(ui_anim_easeOutCubic(-1.0f) == 0.0f);
+    assert(ui_anim_easeOutCubic(0.0f) == 0.0f);
+    assert(ui_anim_easeOutCubic(0.5f) > 0.8f && ui_anim_easeOutCubic(0.5f) < 0.95f);
+    assert(ui_anim_easeOutCubic(1.0f) == 1.0f);
+    assert(ui_anim_easeOutCubic(2.0f) == 1.0f);
+
+    // 2. Critically-damped spring converges with ZERO overshoot
+    UiSpring s;
+    ui_spring_init(&s, 33.0f, 26.0f);
+    ui_spring_setTarget(&s, 234.0f, false);
+    assert(s.active);
+    for (int i = 0; i < 40; ++i) {
+        ui_spring_step(&s, 0.016f, 0.35f, 1.0f);
+        assert(s.value >= 33.0f - 0.001f);
+        assert(s.value <= 234.0f + 0.001f); // zero overshoot!
+    }
+    assert(!s.active);
+    assert(fabsf(s.value - 234.0f) < 0.001f);
+
+    // 3. Live-retargeting continuity (preserves position & velocity mid-flight)
+    UiAnimState anim;
+    ui_anim_init(&anim, true);
+    ui_anim_focusMove(&anim, 33, 28, 234, 28, 171, 128, 1000);
+    assert(ui_anim_isActive(&anim));
+    ui_anim_tick(&anim, 1048); // 48ms into glide
+    float midX = anim.focus.x.value;
+    float midVx = anim.focus.x.velocity;
+    assert(midX > 33.0f && midX < 234.0f);
+    assert(midVx > 0.0f);
+    ui_anim_focusMove(&anim, 234, 28, 435, 176, 171, 128, 1048);
+    assert(fabsf(anim.focus.x.value - midX) < 0.001f);
+    assert(fabsf(anim.focus.x.velocity - midVx) < 0.001f);
+    for (uint32_t t = 1064; t <= 1600; t += 16) {
+        ui_anim_tick(&anim, t);
+    }
+    assert(!anim.focus.active);
+    assert(fabsf(anim.focus.x.value - 435.0f) < 0.01f);
+    assert(fabsf(anim.focus.y.value - 176.0f) < 0.01f);
+
+    // 4. Book-Zoom rect interpolation & screen transition lifecycle
+    UiRect tile = {33, 28, 171, 128};
+    UiRect full = {0, 0, 640, 480};
+    UiRect mid = ui_rect_lerp(tile, full, 0.5f);
+    assert(mid.x == 17 && mid.y == 14 && mid.w == 406 && mid.h == 304);
+    ui_anim_startTransition(&anim, UI_TRANS_ZOOM_IN, 2000, 250, tile);
+    assert(anim.transition.active);
+    ui_anim_tick(&anim, 2125);
+    assert(anim.transition.active && anim.transition.progress > 0.8f);
+    ui_anim_tick(&anim, 2260);
+    assert(!anim.transition.active && anim.transition.progress == 1.0f);
+
+    // 5. Bounce & Child Lock wiggle decay cleanly back to 0
+    ui_anim_triggerScreenBounce(&anim, -1, 3000);
+    ui_anim_triggerLockWiggle(&anim, 3000);
+    assert(ui_anim_isActive(&anim));
+    ui_anim_tick(&anim, 3060);
+    assert(anim.screenBounce.offset < 0.0f);
+    ui_anim_tick(&anim, 3300);
+    assert(!anim.screenBounce.active && anim.screenBounce.offset == 0.0f);
+    assert(!anim.hud.lockWiggle.active && anim.hud.lockWiggle.offset == 0.0f);
+
+    // 6. HUD slide in/out & uiAnimations=false instant mode
+    ui_anim_hudSyncBar(&anim, UI_HUD_BAR_VOLUME, true, 140, 210, 4000);
+    assert(ui_anim_isActive(&anim));
+    ui_anim_setEnabled(&anim, false);
+    assert(!ui_anim_isActive(&anim));
+    assert(anim.hud.barSlide.value == 1.0f);
+    ui_anim_startTransition(&anim, UI_TRANS_PUSH, 5000, 240, tile);
+    assert(!anim.transition.active && !ui_anim_isActive(&anim));
 }
 
 int main(void) {
@@ -244,6 +322,7 @@ int main(void) {
     test_music_meta();
     test_battery_guard();
     test_parameters();
-    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (8 suites)\n");
+    test_ui_anim();
+    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (9 suites)\n");
     return 0;
 }

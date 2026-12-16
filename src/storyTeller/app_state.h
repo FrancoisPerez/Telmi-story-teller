@@ -31,6 +31,7 @@ bool app_volume_up(void);
 bool app_volume_down(void);
 bool app_volume_checkDisplay(void);
 bool app_volume_enforceCap(void);
+int app_hud_consumeBarNudge(void);
 
 // Child lock
 bool applock_isLocked(void);

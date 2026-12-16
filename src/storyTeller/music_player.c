@@ -44,6 +44,19 @@ static int musicBackdropTrackIndex = -1;
 static int musicBackdropRepeatMode = -1;
 static int musicBackdropDuration = -2;
 
+// Cached 9-album page surface + focus-glide tracking
+static SDL_Surface *albumPageCache = NULL;
+static int albumPageCachePage = -1;
+static int lastDisplayedAlbumIndex = -1;
+static int lastDisplayedAlbumPage = -1;
+
+static UiRect musicplayer_albumTileRect(int idx) {
+    int pos = idx % 9;
+    if (pos < 0) pos += 9;
+    UiRect r = {51 + (pos % 3) * 205, 28 + (pos / 3) * 148, 128, 128};
+    return r;
+}
+
 static void (*callback_musicplayer_autoplay)(void) = NULL;
 
 static int musicplayer_cmpAlpha(const void *a, const void *b) {
@@ -272,9 +285,6 @@ static void musicplayer_interfacealbum_drawAlbum(const char *musicDir, int baseI
 
     int x = 51 + (pos % 3) * 205;
     int y = 28 + (pos / 3) * 148;
-    if (musicPlayerAlbumIndex == albumIndex) {
-        video_drawRectangle(x - 5, y - 5, 138, 138, 255, 186, 0);
-    }
     video_screenAddImage(musicDir, fileImageName, x, y, 128);
 }
 
@@ -293,14 +303,35 @@ static void musicplayer_interfacealbum_draw(void) {
 
     int page = musicPlayerAlbumIndex / 9;
     int baseIndex = page * 9;
+
+    if (albumPageCache == NULL || albumPageCachePage != page) {
+        video_screenAddImage(video_systemResDir(), "musicPlayerAlbums.png", 0, 0, 640);
+        for (int p = 0; p < 9; ++p) {
+            musicplayer_interfacealbum_drawAlbum(musicDir, baseIndex, p);
+        }
+        if (albumPageCache == NULL) {
+            albumPageCache = video_createAppSnapshot();
+        }
+        video_captureAppSurface(albumPageCache);
+        albumPageCachePage = page;
+    }
+
+    video_restoreAppSurface(albumPageCache);
     char writePage[32];
     snprintf(writePage, sizeof(writePage), "%i / %i", musicPlayerAlbumIndex + 1, musicPlayerAlbumsCount);
-
-    video_screenAddImage(video_systemResDir(), "musicPlayerAlbums.png", 0, 0, 640);
-    for (int p = 0; p < 9; ++p) {
-        musicplayer_interfacealbum_drawAlbum(musicDir, baseIndex, p);
-    }
     video_screenWriteFont(writePage, fontRegular16, colorWhite60, 590, 456, SDL_ALIGN_RIGHT);
+
+    UiRect curRect = musicplayer_albumTileRect(musicPlayerAlbumIndex);
+    if (lastDisplayedAlbumPage == page && lastDisplayedAlbumIndex >= 0 && lastDisplayedAlbumIndex != musicPlayerAlbumIndex) {
+        UiRect prevRect = musicplayer_albumTileRect(lastDisplayedAlbumIndex);
+        video_anim_setFocusBackdropFromApp();
+        video_anim_focusGlide(prevRect.x, prevRect.y, curRect.x, curRect.y, curRect.w, curRect.h);
+    } else {
+        video_anim_focusCancel();
+    }
+    video_drawFocusBorder(curRect.x, curRect.y, curRect.w, curRect.h);
+    lastDisplayedAlbumIndex = musicPlayerAlbumIndex;
+    lastDisplayedAlbumPage = page;
     video_applyToVideo();
 }
 
@@ -389,6 +420,12 @@ static void musicplayer_load(void) {
 }
 
 static void musicplayer_changeSong(int direction) {
+    if (musicPlayerTracksCount <= 1) {
+        video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
+        hal_haptics_tap();
+        return;
+    }
+    video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 220);
     musicPlayerTrackPosition = 0.0;
     musicPlayerTrackIndex += direction;
     musicplayer_load();
@@ -423,7 +460,21 @@ static void musicplayer_nextSong(void) {
 }
 
 static void musicplayer_changeAlbum(int direction) {
-    musicPlayerAlbumIndex += direction;
+    if (musicPlayerAlbumsCount <= 1) {
+        video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
+        hal_haptics_tap();
+        return;
+    }
+    int oldPage = musicPlayerAlbumIndex / 9;
+    int nextIdx = musicPlayerAlbumIndex + direction;
+    if (nextIdx >= musicPlayerAlbumsCount) nextIdx = 0;
+    else if (nextIdx < 0) nextIdx = musicPlayerAlbumsCount - 1;
+    int newPage = nextIdx / 9;
+    if (newPage != oldPage) {
+        video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
+        lastDisplayedAlbumPage = -1;
+    }
+    musicPlayerAlbumIndex = nextIdx;
     musicplayer_interfacealbum_draw();
 }
 
@@ -441,6 +492,12 @@ void musicplayer_down(void) {
     if (musicPlayerTracksCount == 0) return;
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
+        if (musicPlayerTracksCount <= 1) {
+            video_anim_triggerScreenBounce(-1);
+            hal_haptics_tap();
+            return;
+        }
+        video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 220);
         musicplayer_nextSong();
     } else {
         musicplayer_changeAlbum(3);
@@ -448,8 +505,14 @@ void musicplayer_down(void) {
 }
 
 static void musicplayer_rewind(int deltaSec) {
+    double curPos = audio_getPosition();
+    if (deltaSec < 0 && curPos <= 0.5) {
+        video_anim_triggerScreenBounce(1);
+        hal_haptics_tap();
+        return;
+    }
     double musicDuration = audio_getDuration();
-    musicPlayerTrackPosition = audio_getPosition() + (double) deltaSec;
+    musicPlayerTrackPosition = curPos + (double) deltaSec;
     if (musicPlayerTrackPosition < 0.0) {
         musicPlayerTrackPosition = 0.0;
     } else if (musicDuration > 0.0 && musicPlayerTrackPosition >= musicDuration) {
@@ -498,6 +561,9 @@ void musicplayer_ok(void) {
             musicplayer_interfaceplayer_drawInterface(true);
         }
     } else {
+        UiRect hero = musicplayer_albumTileRect(musicPlayerAlbumIndex);
+        video_anim_prepareZoom(UI_TRANS_ZOOM_IN, hero, 250);
+        lastDisplayedAlbumPage = -1;
         musicPlayerMode = MUSICPLAYER_MODE_PLAYER;
         musicPlayerTrackPosition = 0.0;
         musicPlayerTrackIndex = musicPlayerAlbumsIndex[musicPlayerAlbumIndex];
@@ -506,11 +572,17 @@ void musicplayer_ok(void) {
 }
 
 void musicplayer_jumpAlbum(int direction) {
-    if (musicPlayerTracksCount == 0 || musicPlayerAlbumsCount <= 1) return;
+    if (musicPlayerTracksCount == 0) return;
     musicplayer_screenActivate();
+    if (musicPlayerAlbumsCount <= 1) {
+        video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
+        hal_haptics_tap();
+        return;
+    }
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
         int curAlbum = musicplayer_getCurrentAlbumIndex();
         int nextAlbum = (curAlbum + direction + musicPlayerAlbumsCount) % musicPlayerAlbumsCount;
+        video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
         musicPlayerTrackPosition = 0.0;
         musicPlayerTrackIndex = musicPlayerAlbumsIndex[nextAlbum];
         musicplayer_load();
@@ -524,9 +596,15 @@ void musicplayer_jumpPage(int direction) {
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_ALBUM) {
         int totalPages = (musicPlayerAlbumsCount + 8) / 9;
-        if (totalPages <= 1) return;
+        if (totalPages <= 1) {
+            video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
+            hal_haptics_tap();
+            return;
+        }
         int curPage = musicPlayerAlbumIndex / 9;
         int nextPage = (curPage + direction + totalPages) % totalPages;
+        video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
+        lastDisplayedAlbumPage = -1;
         musicPlayerAlbumIndex = nextPage * 9;
         musicplayer_interfacealbum_draw();
     } else {
@@ -563,6 +641,9 @@ bool musicplayer_home(void) {
         return true;
     }
     musicplayer_screenActivate();
+    UiRect hero = musicplayer_albumTileRect(musicPlayerAlbumIndex);
+    video_anim_prepareZoom(UI_TRANS_ZOOM_IN, hero, 250);
+    lastDisplayedAlbumPage = -1;
     musicplayer_setMode(MUSICPLAYER_MODE_PLAYER);
     return false;
 }
@@ -571,14 +652,27 @@ void musicplayer_forceRefreshScreen(void) {
     bool enableScreen = applock_isLockRecentlyChanged() || applock_isUnlocking() || app_volume_isShowed() || app_brightness_isShowed();
     if (!hal_display_isEnabled() && enableScreen) {
         hal_display_setScreen(true);
+        musicplayer_setMode(musicPlayerMode);
+        return;
     }
-    musicplayer_setMode(musicPlayerMode);
+    video_refreshHud();
 }
 
 void musicplayer_menu(void) {
     if (musicPlayerTracksCount == 0) return;
     musicplayer_screenActivate();
-    musicplayer_setMode(musicPlayerMode == MUSICPLAYER_MODE_PLAYER ? MUSICPLAYER_MODE_ALBUM : MUSICPLAYER_MODE_PLAYER);
+    if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
+        int targetAlbum = musicplayer_getCurrentAlbumIndex();
+        UiRect hero = musicplayer_albumTileRect(targetAlbum);
+        video_anim_prepareZoom(UI_TRANS_ZOOM_OUT, hero, 250);
+        lastDisplayedAlbumPage = -1;
+        musicplayer_setMode(MUSICPLAYER_MODE_ALBUM);
+    } else {
+        UiRect hero = musicplayer_albumTileRect(musicPlayerAlbumIndex);
+        video_anim_prepareZoom(UI_TRANS_ZOOM_IN, hero, 250);
+        lastDisplayedAlbumPage = -1;
+        musicplayer_setMode(MUSICPLAYER_MODE_PLAYER);
+    }
 }
 
 void musicplayer_save(void) {

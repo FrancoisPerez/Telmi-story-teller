@@ -79,6 +79,13 @@ bool app_battery_isCritical(int threshold) {
 
 static long int app_brightness_showedTime = 0;
 static bool app_brightness_showed = false;
+static int app_hud_barNudgeDir = 0;
+
+int app_hud_consumeBarNudge(void) {
+    int dir = app_hud_barNudgeDir;
+    app_hud_barNudgeDir = 0;
+    return dir;
+}
 
 bool app_brightness_isShowed(void) { return app_brightness_showed; }
 
@@ -91,12 +98,22 @@ bool app_brightness_show(void) {
 int app_brightness_getCurrent(void) { return hal_settings_getBrightness(); }
 
 bool app_brightness_up(void) {
-    hal_settings_setBrightness(parameters_getScreenBrightnessValidation(app_brightness_getCurrent() + 1), true, false);
+    int before = app_brightness_getCurrent();
+    hal_settings_setBrightness(parameters_getScreenBrightnessValidation(before + 1), true, false);
+    if (app_brightness_getCurrent() <= before) {
+        app_hud_barNudgeDir = -1;
+        hal_haptics_tap();
+    }
     return app_brightness_show();
 }
 
 bool app_brightness_down(void) {
-    hal_settings_setBrightness(app_brightness_getCurrent() - 1, true, false);
+    int before = app_brightness_getCurrent();
+    hal_settings_setBrightness(before - 1, true, false);
+    if (app_brightness_getCurrent() >= before) {
+        app_hud_barNudgeDir = 1;
+        hal_haptics_tap();
+    }
     return app_brightness_show();
 }
 
@@ -124,12 +141,22 @@ bool app_volume_show(void) {
 int app_volume_getCurrent(void) { return hal_settings_getVolume(); }
 
 bool app_volume_up(void) {
-    hal_settings_setVolume(parameters_getAudioVolumeValidation(app_volume_getCurrent() + 1), true);
+    int before = app_volume_getCurrent();
+    hal_settings_setVolume(parameters_getAudioVolumeValidation(before + 1), true);
+    if (app_volume_getCurrent() <= before) {
+        app_hud_barNudgeDir = -1;
+        hal_haptics_tap();
+    }
     return app_volume_show();
 }
 
 bool app_volume_down(void) {
-    hal_settings_setVolume(app_volume_getCurrent() - 1, true);
+    int before = app_volume_getCurrent();
+    hal_settings_setVolume(before - 1, true);
+    if (app_volume_getCurrent() >= before) {
+        app_hud_barNudgeDir = 1;
+        hal_haptics_tap();
+    }
     return app_volume_show();
 }
 
