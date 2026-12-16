@@ -271,6 +271,11 @@ bool app_canClearCurrentSave(void) {
     return appOpened && appIndex == APP_STORIES && stories_canClearCurrentSave();
 }
 
+bool app_getClearSaveRingPos(int *outX, int *outY) {
+    if (!app_canClearCurrentSave()) return false;
+    return stories_getClearSaveRingPos(outX, outY);
+}
+
 void app_clearCurrentSave(void) {
     if (app_canClearCurrentSave()) {
         stories_clearCurrentSave();
@@ -297,6 +302,10 @@ void app_surprise(void) {
     if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
         stories_pickRandom();
     }
+}
+
+bool app_isSurpriseShuffling(void) {
+    return appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) && stories_isSurpriseShuffling();
 }
 
 void app_toggleFavorite(void) {

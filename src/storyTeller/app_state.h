@@ -38,6 +38,7 @@ bool applock_isLocked(void);
 bool applock_isRecentlyUnlocked(void);
 bool applock_isLockRecentlyChanged(void);
 bool applock_isUnlocking(void);
+float applock_getHoldProgress(void);
 bool applock_startTimer(void);
 bool applock_stopTimer(void);
 bool applock_lock(void);

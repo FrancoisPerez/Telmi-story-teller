@@ -306,10 +306,55 @@ static void test_ui_anim(void) {
     // 6. HUD slide in/out & uiAnimations=false instant mode
     ui_anim_hudSyncBar(&anim, UI_HUD_BAR_VOLUME, true, 140, 210, 4000);
     assert(ui_anim_isActive(&anim));
+
+    // 7. iOS windowed page dots (1 page, <=7 pages, >7 pages start/middle/end)
+    UiPageDots dots;
+    ui_anim_computePageDots(0, 1, &dots);
+    assert(dots.count == 0);
+    ui_anim_computePageDots(2, 5, &dots);
+    assert(dots.count == 5 && dots.activeSlot == 2 && dots.dotScale[2] > 1.0f);
+    ui_anim_computePageDots(8, 18, &dots);
+    assert(dots.count == 7 && dots.activeSlot == 3);
+    assert(dots.dotScale[0] < 0.7f && dots.dotScale[6] < 0.7f); // both ends tapered!
+    ui_anim_computePageDots(0, 18, &dots);
+    assert(dots.count == 7 && dots.activeSlot == 0 && dots.dotScale[6] < 0.7f);
+    ui_anim_computePageDots(17, 18, &dots);
+    assert(dots.count == 7 && dots.activeSlot == 6 && dots.dotScale[0] < 0.7f);
+
+    // 8. Floating pill toast, circular hold ring, star pop & smart 6s low-power ambient
+    ui_anim_showToast(&anim, "+30s >>", 800, 6000);
+    assert(anim.toast.active);
+    ui_anim_tick(&anim, 6200);
+    assert(anim.toast.slide >= 0.99f);
+    ui_anim_showToast(&anim, "+60s >>", 800, 6500); // retarget stays open!
+    assert(anim.toast.slide >= 0.99f);
+    ui_anim_tick(&anim, 7600);
+    assert(!anim.toast.active);
+
+    ui_anim_setHoldRing(&anim, true, 320, 413, 44, 1.5f);
+    assert(anim.holdRing.active && anim.holdRing.progress == 1.0f);
+    ui_anim_triggerStarPop(&anim, 100, 100, true, 8000);
+    assert(anim.starPop.active);
+    ui_anim_tick(&anim, 8400);
+    assert(!anim.starPop.active);
+
+    ui_anim_setAmbientGlow(&anim, true, 9000);
+    assert(ui_anim_isAmbientActive(&anim));
+    ui_anim_tick(&anim, 9100);
+    assert(anim.ambient.glowActive);
+    ui_anim_tick(&anim, 15600); // >6.5s idle -> auto-settles to 0fps!
+    assert(!anim.ambient.glowActive && anim.ambient.glowIntensity == 0.0f);
+
+    ui_anim_setAmbientEq(&anim, true, 16000);
+    ui_anim_tick(&anim, 16100);
+    assert(anim.ambient.eqBars[0] > 0.0f && anim.ambient.eqBars[0] <= 1.0f);
+    ui_anim_setAmbientEq(&anim, false, 16200);
+
+    // 9. uiAnimations=false instant fallback
     ui_anim_setEnabled(&anim, false);
-    assert(!ui_anim_isActive(&anim));
+    assert(!ui_anim_isActive(&anim) && !ui_anim_isAmbientActive(&anim));
     assert(anim.hud.barSlide.value == 1.0f);
-    ui_anim_startTransition(&anim, UI_TRANS_PUSH, 5000, 240, tile);
+    ui_anim_startTransition(&anim, UI_TRANS_PUSH, 17000, 240, tile);
     assert(!anim.transition.active && !ui_anim_isActive(&anim));
 }
 

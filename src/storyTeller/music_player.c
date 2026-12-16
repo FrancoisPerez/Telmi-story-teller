@@ -177,10 +177,10 @@ static void musicplayer_drawSideMusic(const char *musicDir, int index, int top) 
         fileImageName, sizeof(fileImageName)
     );
 
-    video_screenAddImage(musicDir, fileImageName, 55, top + 9, 64);
-    video_screenWriteFont(writeTitle, fontBold20, colorWhite60, 150, top + 17, SDL_ALIGN_LEFT);
+    video_screenAddRoundedCard(musicDir, fileImageName, 55, top + 9, 64, 64, 6);
+    video_screenWriteFontEllipsis(writeTitle, fontBold20, colorWhite60, 150, top + 17, SDL_ALIGN_LEFT, 455);
     if (writeArtist[0] != '\0') {
-        video_screenWriteFont(writeArtist, fontRegular16, colorWhite60, 150, top + 43, SDL_ALIGN_LEFT);
+        video_screenWriteFontEllipsis(writeArtist, fontRegular16, colorWhite60, 150, top + 43, SDL_ALIGN_LEFT, 455);
     }
 }
 
@@ -203,10 +203,10 @@ static void musicplayer_rebuildBackdrop(int musicDuration) {
 
     video_screenBlack();
     video_screenAddImage(video_systemResDir(), "musicPlayer.png", 0, 0, 640);
-    video_screenAddImage(musicDir, fileImageName, 24, 176, 128);
-    video_screenWriteFont(writeTitle, fontBold24, colorWhite, 185, 190, SDL_ALIGN_LEFT);
+    video_screenAddRoundedCard(musicDir, fileImageName, 24, 176, 128, 128, 10);
+    video_screenWriteFontEllipsis(writeTitle, fontBold24, colorWhite, 185, 190, SDL_ALIGN_LEFT, 425);
     if (writeArtist[0] != '\0') {
-        video_screenWriteFont(writeArtist, fontRegular20, colorWhite, 185, 222, SDL_ALIGN_LEFT);
+        video_screenWriteFontEllipsis(writeArtist, fontRegular20, colorWhite, 185, 222, SDL_ALIGN_LEFT, 425);
     }
     video_screenWriteFont(writeDuration, fontRegular18, colorWhite, 605, 275, SDL_ALIGN_RIGHT);
     if (!parameters_getMusicDisableRepeatModes()) {
@@ -244,16 +244,19 @@ static void musicplayer_interfaceplayer_drawInterface(bool forceDraw) {
     }
 
     // Fast dirty-region update: restore cached backdrop, only repaint dynamic bar + clock + sleep badge!
+    video_anim_setAmbientGlow(false);
+    video_anim_focusCancel();
     video_restoreAppSurface(musicBackdropCache);
     if (musicDuration > 0) {
         int barW = (int) ((double) musicPosition * 422.0 / (double) musicDuration);
         if (barW < 0) barW = 0;
         if (barW > 422) barW = 422;
-        video_drawRectangle(185, 258, barW, 12, 255, 186, 0);
+        video_drawPillBar(185, 258, barW, 12, 255, 186, 0);
     }
     char writeTime[32];
     snprintf(writeTime, sizeof(writeTime), "%i:%02i", musicPosition / 60, musicPosition % 60);
     video_screenWriteFont(writeTime, fontRegular18, colorWhite, 185, 275, SDL_ALIGN_LEFT);
+    video_anim_setAmbientEq(!audio_isPaused() && audio_isPlaying(), 255, 279, 14);
 
     if (musicPlayerSleepTimerEnd > 0) {
         char strSleep[32];
@@ -285,7 +288,7 @@ static void musicplayer_interfacealbum_drawAlbum(const char *musicDir, int baseI
 
     int x = 51 + (pos % 3) * 205;
     int y = 28 + (pos / 3) * 148;
-    video_screenAddImage(musicDir, fileImageName, x, y, 128);
+    video_screenAddRoundedCard(musicDir, fileImageName, x, y, 128, 128, 10);
 }
 
 static void musicplayer_interfacealbum_draw(void) {
@@ -302,6 +305,7 @@ static void musicplayer_interfacealbum_draw(void) {
     musicplayer_dirPath(musicDir, sizeof(musicDir));
 
     int page = musicPlayerAlbumIndex / 9;
+    int totalPages = (musicPlayerAlbumsCount + 8) / 9;
     int baseIndex = page * 9;
 
     if (albumPageCache == NULL || albumPageCachePage != page) {
@@ -317,19 +321,24 @@ static void musicplayer_interfacealbum_draw(void) {
     }
 
     video_restoreAppSurface(albumPageCache);
+    video_drawPageDots(page, totalPages, 320, 465);
     char writePage[32];
     snprintf(writePage, sizeof(writePage), "%i / %i", musicPlayerAlbumIndex + 1, musicPlayerAlbumsCount);
     video_screenWriteFont(writePage, fontRegular16, colorWhite60, 590, 456, SDL_ALIGN_RIGHT);
 
     UiRect curRect = musicplayer_albumTileRect(musicPlayerAlbumIndex);
+    video_anim_setFocusBackdropFromApp();
+    video_anim_captureFocusCard(curRect.x, curRect.y, curRect.w, curRect.h);
+    video_anim_setAmbientEq(false, 0, 0, 0);
+    video_anim_setAmbientGlow(true);
+
     if (lastDisplayedAlbumPage == page && lastDisplayedAlbumIndex >= 0 && lastDisplayedAlbumIndex != musicPlayerAlbumIndex) {
         UiRect prevRect = musicplayer_albumTileRect(lastDisplayedAlbumIndex);
-        video_anim_setFocusBackdropFromApp();
         video_anim_focusGlide(prevRect.x, prevRect.y, curRect.x, curRect.y, curRect.w, curRect.h);
     } else {
-        video_anim_focusCancel();
+        video_anim_focusLandLift(curRect.x, curRect.y, curRect.w, curRect.h);
     }
-    video_drawFocusBorder(curRect.x, curRect.y, curRect.w, curRect.h);
+    video_anim_drawRestingFocusCard(curRect.x, curRect.y, curRect.w, curRect.h);
     lastDisplayedAlbumIndex = musicPlayerAlbumIndex;
     lastDisplayedAlbumPage = page;
     video_applyToVideo();
@@ -350,14 +359,16 @@ static void musicplayer_screenUpdate(bool forceDraw) {
     if (!hal_display_isEnabled() || musicPlayerTracksList == NULL) {
         return;
     }
+    if (video_anim_isFadingToBlack()) {
+        return;
+    }
     long int ts = get_time();
     if (musicPlayerScreenUpdateTime != ts) {
         musicPlayerScreenUpdateTime = ts;
         bool enableScreen = applock_isLockRecentlyChanged() || applock_isUnlocking() || app_volume_isShowed() || app_brightness_isShowed();
         long int inactivityTime = ts - musicPlayerLastActivity;
         if (inactivityTime > 10 && !enableScreen) {
-            video_displayBlackScreen();
-            hal_display_setScreen(false);
+            video_anim_startFadeToBlack(350, NULL);
             return;
         }
     }
@@ -384,6 +395,7 @@ void musicplayer_update(void) {
 }
 
 static void musicplayer_screenActivate(void) {
+    video_anim_cancelFadeToBlack();
     musicPlayerLastActivity = get_time();
     hal_display_setScreen(true);
 }
@@ -425,7 +437,8 @@ static void musicplayer_changeSong(int direction) {
         hal_haptics_tap();
         return;
     }
-    video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 220);
+    // Vertical slide matches the Music Player's vertical track list!
+    video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_UP : UI_TRANS_SLIDE_DOWN, 220);
     musicPlayerTrackPosition = 0.0;
     musicPlayerTrackIndex += direction;
     musicplayer_load();
@@ -497,7 +510,7 @@ void musicplayer_down(void) {
             hal_haptics_tap();
             return;
         }
-        video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 220);
+        video_anim_prepareTransition(UI_TRANS_SLIDE_UP, 220);
         musicplayer_nextSong();
     } else {
         musicplayer_changeAlbum(3);
@@ -529,7 +542,11 @@ void musicplayer_next(void) {
     if (musicPlayerTracksCount == 0) return;
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
-        musicplayer_rewind(time_adaptiveSeekStep(1));
+        int step = time_adaptiveSeekStep(1);
+        musicplayer_rewind(step);
+        char pill[24];
+        snprintf(pill, sizeof(pill), "+%ds >>", step);
+        video_anim_showToast(pill, 750);
     } else {
         musicplayer_changeAlbum(1);
     }
@@ -539,7 +556,11 @@ void musicplayer_previous(void) {
     if (musicPlayerTracksCount == 0) return;
     musicplayer_screenActivate();
     if (musicPlayerMode == MUSICPLAYER_MODE_PLAYER) {
-        musicplayer_rewind(time_adaptiveSeekStep(-1));
+        int step = time_adaptiveSeekStep(-1);
+        musicplayer_rewind(step);
+        char pill[24];
+        snprintf(pill, sizeof(pill), "<< -%ds", -step);
+        video_anim_showToast(pill, 750);
     } else {
         musicplayer_changeAlbum(-1);
     }

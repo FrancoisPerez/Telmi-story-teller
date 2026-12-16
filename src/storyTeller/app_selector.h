@@ -27,11 +27,13 @@ void app_prevPage(void);
 void app_nextPage(void);
 
 bool app_canClearCurrentSave(void);
+bool app_getClearSaveRingPos(int *outX, int *outY);
 void app_clearCurrentSave(void);
 void app_onUserActivity(void);
 void app_pauseIfPlaying(void);
 
 void app_surprise(void);
+bool app_isSurpriseShuffling(void);
 void app_toggleFavorite(void);
 void app_jumpNextFavorite(void);
 void app_jumpNextInProgress(void);

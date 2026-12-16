@@ -47,7 +47,7 @@ int main(int argc, char *argv[]) {
     long startPowerPressedTime = 0;
     bool startHoldPressed = false;
     bool startHoldTriggered = false;
-    long startHoldPressedTime = 0;
+    unsigned long startHoldPressedMs = 0;
 
     while (1) {
         if (autosleep_isSleepingTime() ||
@@ -56,9 +56,30 @@ int main(int argc, char *argv[]) {
             goto exit_loop;
         }
 
-        if (startHoldPressed && !startHoldTriggered && (get_time() - startHoldPressedTime) >= 1) {
+        if (startHoldPressed && !startHoldTriggered && (time_monotonicMs() - startHoldPressedMs) >= 1000UL) {
             startHoldTriggered = true;
+            video_anim_setHoldRing(false, 0, 0, 24, 0.0f);
             app_clearCurrentSave();
+        }
+
+        // Smooth circular golden hold progress rings (3s Menu Lock or 1s Start/Select Clear Save)
+        bool holdRingShown = false;
+        float lockProg = applock_getHoldProgress();
+        if (lockProg > 0.0f) {
+            video_anim_setHoldRing(true, 320, 413, 44, lockProg);
+            holdRingShown = true;
+        } else if (startHoldPressed && !startHoldTriggered) {
+            unsigned long el = time_monotonicMs() - startHoldPressedMs;
+            int rx = 0, ry = 0;
+            if (el >= 150UL && app_getClearSaveRingPos(&rx, &ry)) {
+                float p = (float) (el - 150UL) / 850.0f;
+                if (p > 1.0f) p = 1.0f;
+                video_anim_setHoldRing(true, rx, ry, 24, p);
+                holdRingShown = true;
+            }
+        }
+        if (!holdRingShown) {
+            video_anim_setHoldRing(false, 0, 0, 24, 0.0f);
         }
 
         bool forceRefreshScreen = applock_checkLock();
@@ -89,7 +110,9 @@ int main(int argc, char *argv[]) {
             forceRefreshScreen = true;
         }
 
-        int pollTimeoutMs = video_anim_isActive() ? 0 : (hal_display_isEnabled() ? 20 : 50);
+        int pollTimeoutMs = (video_anim_isActive() || app_isSurpriseShuffling() || holdRingShown)
+                                ? 0
+                                : (hal_display_isEnabled() ? 20 : 50);
         HalKeyEvent ev;
         if (hal_input_poll(pollTimeoutMs, &ev)) {
             if (ev.action == HAL_KEY_QUIT) {
@@ -114,7 +137,7 @@ int main(int argc, char *argv[]) {
                         case HAL_BTN_START:
                         case HAL_BTN_SELECT:
                             if (!applock_isLocked() && app_canClearCurrentSave()) {
-                                startHoldPressedTime = get_time();
+                                startHoldPressedMs = time_monotonicMs();
                                 startHoldPressed = true;
                                 startHoldTriggered = false;
                             }
@@ -137,6 +160,8 @@ int main(int argc, char *argv[]) {
                         break;
                     }
                     autosleep_keepAwake();
+                    video_anim_cancelFadeToBlack();
+                    video_anim_touchActivity();
                     app_onUserActivity();
                     switch (ev.button) {
                         case HAL_BTN_POWER:

@@ -50,13 +50,11 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 - **Opt-in auto-next episode** (`storyAutoNextEpisode`) with season-end stop guard (`ok.index > 0`).
 
 ### Library, Navigation & Child-Friendliness
-- **60fps Storybook Motion System (`uiAnimations`, enabled by default):**
-  - Smooth boot splash cross-fade into the first screen.
-  - Critically-damped iOS-style push/pop screen slides (with gentle 25% outgoing parallax & soft dim) and horizontal page slides.
-  - **iPadOS Book-Zoom** when opening/closing a story from the 9-tile grid (and switching between Album Grid & Music Player).
-  - **Live-retargeting spring focus frame** gliding fluidly across the 9-tile grid even when kids mash D-pad rapidly — never blocks or drops input.
-  - Smooth slide/fade HUD overlays (Volume/Brightness bars with eased level fill, Child Lock icon, gentle bedroom wake Timeline fade) + subtle rubber-band bounce / Child Lock wiggle with haptic ticks at true limits.
-  - Zero idle battery impact: runs at 60Hz VSync *only* during ~240ms active motion, then drops straight back to blocking `20ms`/`50ms` `poll()` sleep.
+- **60fps Cozy Storybook Motion System (`uiAnimations`, enabled by default):**
+  - **Board-Book Shelf:** 10px rounded cover cards with soft drop shadows (baked into the page cache = 0ms/frame), Apple TV-style ~5% focus card lift with luminous breathing glow (auto-settles to 0fps after 6s idle), iOS windowed page dots (`· • ● • ·`), and clean `...` title truncation.
+  - **Spatial Transitions:** Boot-splash cross-fade, critically-damped iOS push/pop slides (25% outgoing parallax & soft dim), horizontal page/choice slides, vertical track slides matching Music Player's vertical list, and **iPadOS Book-Zoom** opening/closing stories & music albums with rounded-to-full corner morphing.
+  - **Icon-First Feedback:** Circular golden progress rings during 3s `Menu` (Child Lock) and 1s `START`/`SELECT` (Clear Bookmark) holds, translucent top-center floating pills for category jumps & `±10s/30s/60s` adaptive seek, animated gold ★ pop on Favorite, playful 480ms **"Surprise Me!"** 4-cover card shuffle, and subtle 3-bar equalizer next to Play while screen is awake.
+  - **Cozy Bedtime & Power:** 350ms gentle fade-to-black before backlight sleep, smooth HUD bars with cap nudge & Child Lock wiggle, and zero idle battery penalty (60Hz VSync only during active transitions, ~20fps low-power ambient, 0fps when idle or dark).
 - **Fast browsing:** `L1`/`R1` jumps categories (Stories) or albums (Music); `L2`/`R2` jumps full 9-tile pages.
 - **Favorites & Quick-Jumps (Story browser):**
   - `Menu + A` — Toggle ★ Favorite (persisted in `Saves/Stories/.favorites`, gold star badge on cover)

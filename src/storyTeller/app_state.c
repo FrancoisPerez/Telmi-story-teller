@@ -182,21 +182,35 @@ bool app_volume_enforceCap(void) {
 static bool app_lock_IsLocked = false;
 static bool app_lock_IsRecentlyUnlocked = false;
 static bool app_lock_autoEngaged = false;
-static long app_lock_Timer = 0;
+static unsigned long app_lock_TimerMs = 0;
 static long app_lock_ChangedTimer = 0;
+
+#define APPLOCK_HOLD_DEADZONE_MS 220UL
+#define APPLOCK_HOLD_DURATION_MS 2500UL
 
 bool applock_isLocked(void) { return app_lock_IsLocked; }
 bool applock_isRecentlyUnlocked(void) { return app_lock_IsRecentlyUnlocked; }
 bool applock_isLockRecentlyChanged(void) { return app_lock_ChangedTimer != 0; }
-bool applock_isUnlocking(void) { return app_lock_IsLocked && app_lock_Timer != 0; }
+bool applock_isUnlocking(void) { return app_lock_IsLocked && app_lock_TimerMs != 0; }
+
+float applock_getHoldProgress(void) {
+    if (app_lock_TimerMs == 0) return 0.0f;
+    unsigned long elapsed = time_monotonicMs() - app_lock_TimerMs;
+    if (elapsed < APPLOCK_HOLD_DEADZONE_MS) return 0.0f;
+    float prog = (float) (elapsed - APPLOCK_HOLD_DEADZONE_MS) / (float) (APPLOCK_HOLD_DURATION_MS - APPLOCK_HOLD_DEADZONE_MS);
+    if (prog < 0.0f) prog = 0.0f;
+    if (prog > 1.0f) prog = 1.0f;
+    return prog;
+}
 
 bool applock_startTimer(void) {
-    app_lock_Timer = get_time();
+    app_lock_TimerMs = time_monotonicMs();
+    if (app_lock_TimerMs == 0) app_lock_TimerMs = 1;
     return app_lock_IsLocked;
 }
 
 bool applock_stopTimer(void) {
-    app_lock_Timer = 0;
+    app_lock_TimerMs = 0;
     return app_lock_IsLocked;
 }
 
@@ -223,7 +237,7 @@ void applock_autoLockSilent(void) {
     if (!app_lock_IsLocked) {
         app_lock_IsLocked = true;
         app_lock_autoEngaged = true;
-        app_lock_Timer = 0;
+        app_lock_TimerMs = 0;
         app_lock_ChangedTimer = 0;
         app_lock_IsRecentlyUnlocked = false;
     }
@@ -233,17 +247,17 @@ void applock_autoUnlockIfAuto(void) {
     if (app_lock_IsLocked && app_lock_autoEngaged) {
         app_lock_IsLocked = false;
         app_lock_autoEngaged = false;
-        app_lock_Timer = 0;
+        app_lock_TimerMs = 0;
         app_lock_ChangedTimer = 0;
         app_lock_IsRecentlyUnlocked = false;
     }
 }
 
 bool applock_checkLock(void) {
-    long now = get_time();
-    if (app_lock_Timer != 0 && (now - app_lock_Timer) > 2) {
+    if (app_lock_TimerMs != 0 && (time_monotonicMs() - app_lock_TimerMs) >= APPLOCK_HOLD_DURATION_MS) {
         return app_lock_IsLocked ? applock_unlock() : applock_lock();
     }
+    long now = get_time();
     if (app_lock_ChangedTimer != 0 && (now - app_lock_ChangedTimer) > 2) {
         app_lock_ChangedTimer = 0;
         app_lock_IsRecentlyUnlocked = false;

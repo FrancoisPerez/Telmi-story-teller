@@ -32,9 +32,13 @@ void video_displayBootSplash(void);
 
 void video_screenBlack(void);
 void video_drawRectangle(int x, int y, int width, int height, Uint8 r, Uint8 g, Uint8 b);
+void video_drawPillBar(int x, int y, int width, int height, Uint8 r, Uint8 g, Uint8 b);
 void video_drawFocusBorder(int x, int y, int width, int height);
 void video_screenAddImage(const char *dir, const char *name, int x, int y, int width);
+void video_screenAddRoundedCard(const char *dir, const char *name, int x, int y, int width, int height, int radius);
 void video_screenWriteFont(const char *text, TTF_Font *font, SDL_Color color, int x, int y, int align);
+void video_screenWriteFontEllipsis(const char *text, TTF_Font *font, SDL_Color color, int x, int y, int align, int maxWidth);
+void video_drawPageDots(int currentPage, int totalPages, int centerX, int centerY);
 void video_applyToVideo(void);
 void video_refreshHud(void);
 void video_displayImage(const char *dir, const char *name);
@@ -49,17 +53,32 @@ void video_restoreAppSurface(SDL_Surface *src);
 void video_anim_setEnabled(bool enabled);
 bool video_anim_isEnabled(void);
 bool video_anim_isActive(void);
+bool video_anim_isAmbientActive(void);
 void video_anim_tick(void);
 
 void video_anim_prepareTransition(UiTransitionType type, uint32_t durationMs);
 void video_anim_prepareZoom(UiTransitionType type, UiRect heroRect, uint32_t durationMs);
+void video_anim_startFadeToBlack(uint32_t durationMs, void (*onComplete)(void));
+bool video_anim_isFadingToBlack(void);
+void video_anim_cancelFadeToBlack(void);
 void video_anim_cancelAll(void);
 
+// Cozy board-book focus glide + active card lift + low-power breathing glow
 void video_anim_setFocusBackdropFromApp(void);
+void video_anim_captureFocusCard(int x, int y, int w, int h);
+void video_anim_drawRestingFocusCard(int x, int y, int w, int h);
 void video_anim_focusGlide(int fromX, int fromY, int toX, int toY, int w, int h);
+void video_anim_focusLandLift(int x, int y, int w, int h);
 void video_anim_focusCancel(void);
 
+// Micro-interactions, pills, hold rings, star pop, and ambient living details
 void video_anim_triggerScreenBounce(int dirX);
 void video_anim_triggerLockWiggle(void);
+void video_anim_showToast(const char *text, uint32_t holdMs);
+void video_anim_setHoldRing(bool active, int cx, int cy, int radius, float progress);
+void video_anim_triggerStarPop(int cx, int cy, bool added);
+void video_anim_setAmbientGlow(bool enabled);
+void video_anim_touchActivity(void);
+void video_anim_setAmbientEq(bool enabled, int x, int y, int height);
 
 #endif // STORYTELLER_SDL_HELPER_H__

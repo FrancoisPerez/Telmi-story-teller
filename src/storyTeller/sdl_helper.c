@@ -24,7 +24,12 @@
 #include "utils/file.h"
 #include "utils/str.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define SURFACE_CACHE_SIZE 64
+#define CARD_CORNER_RADIUS 10
 
 typedef struct {
     uint64_t hash;
@@ -36,6 +41,7 @@ static SDL_Surface *screen = NULL;
 static SDL_Surface *appSurface = NULL;
 static SDL_Surface *prevFrameSurface = NULL;
 static SDL_Surface *focusBackdropSurface = NULL;
+static SDL_Surface *focusCardSurface = NULL;
 static SDL_Surface *dimOverlaySurface = NULL;
 static SDL_Texture *texture = NULL;
 static SDL_Renderer *renderer = NULL;
@@ -47,12 +53,22 @@ static uint32_t pendingTransDurationMs = 0;
 static UiRect pendingTransHeroRect = {0, 0, 0, 0};
 static uint32_t lastAnimPresentMs = 0;
 
-static Uint8 video_clampAlpha(float v) {
-    long a = lroundf(v);
-    if (a < 0) return 0;
-    if (a > 255) return 255;
-    return (Uint8) a;
-}
+// Focus resting/lifted card state
+static UiRect focusCardTargetRect = {0, 0, 0, 0};
+static bool focusCardValid = false;
+
+// Bedtime gentle fade-to-black completion hook
+static bool fadeToBlackActive = false;
+static void (*fadeToBlackCallback)(void) = NULL;
+
+// Cached toast text surface (avoids per-frame TTF rasterization during 60fps slide)
+static SDL_Surface *toastTextCache = NULL;
+static char toastTextCachedStr[64] = "";
+
+// Equalizer anchor position on screen
+static int eqPosX = 0;
+static int eqPosY = 0;
+static int eqMaxH = 16;
 
 static char sysResDir[512] = "";
 static char thumbCacheDir[512] = "";
@@ -69,6 +85,13 @@ SDL_Color colorWhite60 = {189, 186, 193, 255};
 SDL_Color colorPurple = {37, 16, 58, 255};
 SDL_Color colorOrange = {255, 181, 0, 255};
 SDL_Color colorRed = {238, 45, 0, 255};
+
+static Uint8 video_clampAlpha(float v) {
+    long a = lroundf(v);
+    if (a < 0) return 0;
+    if (a > 255) return 255;
+    return (Uint8) a;
+}
 
 const char *video_systemResDir(void) {
     if (sysResDir[0] == '\0') {
@@ -133,7 +156,6 @@ static SDL_Surface *video_loadAndCacheImage(const char *imagePath) {
 }
 
 static bool video_shouldDiskCacheThumb(const char *imagePath, int width) {
-    // Disk-cache downscaled cover thumbnails (Stories & Music), never small UI icons or full 640px screens.
     if (width <= 0 || width >= 640) {
         return false;
     }
@@ -259,6 +281,235 @@ static SDL_Surface *video_loadAndScaleImage(const char *imagePath, int width) {
     return image;
 }
 
+// --- Low-level fast software vector primitives (32-bit RGB888 surfaces) ---
+
+static inline void video_blendPixel(SDL_Surface *dst, int x, int y, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || a == 0 || x < 0 || y < 0 || x >= dst->w || y >= dst->h) return;
+    Uint32 *p = (Uint32 *) ((Uint8 *) dst->pixels + y * dst->pitch) + x;
+    if (a == 255) {
+        *p = SDL_MapRGB(dst->format, r, g, b);
+        return;
+    }
+    Uint8 dr, dg, db;
+    SDL_GetRGB(*p, dst->format, &dr, &dg, &db);
+    Uint32 inv = 255u - (Uint32) a;
+    Uint8 or_ = (Uint8) (((Uint32) r * a + (Uint32) dr * inv) / 255u);
+    Uint8 og_ = (Uint8) (((Uint32) g * a + (Uint32) dg * inv) / 255u);
+    Uint8 ob_ = (Uint8) (((Uint32) b * a + (Uint32) db * inv) / 255u);
+    *p = SDL_MapRGB(dst->format, or_, og_, ob_);
+}
+
+static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || a == 0 || y < 0 || y >= dst->h) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 > dst->w) x1 = dst->w;
+    if (x0 >= x1) return;
+    if (a == 255) {
+        SDL_Rect rect = {x0, y, x1 - x0, 1};
+        SDL_FillRect(dst, &rect, SDL_MapRGB(dst->format, r, g, b));
+        return;
+    }
+    Uint32 *row = (Uint32 *) ((Uint8 *) dst->pixels + y * dst->pitch);
+    Uint32 inv = 255u - (Uint32) a;
+    for (int x = x0; x < x1; ++x) {
+        Uint8 dr, dg, db;
+        SDL_GetRGB(row[x], dst->format, &dr, &dg, &db);
+        Uint8 or_ = (Uint8) (((Uint32) r * a + (Uint32) dr * inv) / 255u);
+        Uint8 og_ = (Uint8) (((Uint32) g * a + (Uint32) dg * inv) / 255u);
+        Uint8 ob_ = (Uint8) (((Uint32) b * a + (Uint32) db * inv) / 255u);
+        row[x] = SDL_MapRGB(dst->format, or_, og_, ob_);
+    }
+}
+
+static void video_drawRoundedRectAlpha(SDL_Surface *dst, int x, int y, int w, int h, int radius,
+                                       Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || w <= 0 || h <= 0 || a == 0) return;
+    if (radius < 0) radius = 0;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+
+    if (radius == 0) {
+        if (a == 255) {
+            SDL_Rect rect = {x, y, w, h};
+            SDL_FillRect(dst, &rect, SDL_MapRGB(dst->format, r, g, b));
+        } else {
+            for (int row = 0; row < h; ++row) {
+                video_fillHLineAlpha(dst, x, x + w, y + row, r, g, b, a);
+            }
+        }
+        return;
+    }
+
+    // Middle solid band
+    int midH = h - 2 * radius;
+    if (midH > 0) {
+        if (a == 255) {
+            SDL_Rect mid = {x, y + radius, w, midH};
+            SDL_FillRect(dst, &mid, SDL_MapRGB(dst->format, r, g, b));
+        } else {
+            for (int row = 0; row < midH; ++row) {
+                video_fillHLineAlpha(dst, x, x + w, y + radius + row, r, g, b, a);
+            }
+        }
+    }
+
+    // Rounded top & bottom caps
+    float rf = (float) radius;
+    for (int row = 0; row < radius; ++row) {
+        float dy = rf - ((float) row + 0.5f);
+        float dx = sqrtf(rf * rf - dy * dy);
+        int inset = (int) floorf(rf - dx);
+        if (inset < 0) inset = 0;
+        video_fillHLineAlpha(dst, x + inset, x + w - inset, y + row, r, g, b, a);
+        video_fillHLineAlpha(dst, x + inset, x + w - inset, y + h - 1 - row, r, g, b, a);
+    }
+}
+
+static void video_drawCircleAlpha(SDL_Surface *dst, int cx, int cy, float radius,
+                                  Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || radius <= 0.2f || a == 0) return;
+    int ri = (int) ceilf(radius);
+    float r2 = radius * radius;
+    for (int dy = -ri; dy <= ri; ++dy) {
+        float fdy = (float) dy;
+        float rem = r2 - fdy * fdy;
+        if (rem < 0.0f) continue;
+        int halfW = (int) lroundf(sqrtf(rem));
+        video_fillHLineAlpha(dst, cx - halfW, cx + halfW + 1, cy + dy, r, g, b, a);
+    }
+}
+
+static void video_blitSurfaceRounded(SDL_Surface *src, SDL_Surface *dst, int dstX, int dstY,
+                                     int w, int h, int radius) {
+    if (src == NULL || dst == NULL || w <= 0 || h <= 0) return;
+    if (radius < 0) radius = 0;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+
+    if (radius == 0) {
+        SDL_Rect dstRect = {dstX, dstY, w, h};
+        if (src->w == w && src->h == h) {
+            SDL_BlitSurface(src, NULL, dst, &dstRect);
+        } else {
+            SDL_BlitScaled(src, NULL, dst, &dstRect);
+        }
+        return;
+    }
+
+    // Fast path when src matches target size (100% of cached 9-tile covers!)
+    if (src->w == w && src->h == h) {
+        int midH = h - 2 * radius;
+        if (midH > 0) {
+            SDL_Rect sMid = {0, radius, w, midH};
+            SDL_Rect dMid = {dstX, dstY + radius, w, midH};
+            SDL_BlitSurface(src, &sMid, dst, &dMid);
+        }
+        float rf = (float) radius;
+        for (int row = 0; row < radius; ++row) {
+            float dy = rf - ((float) row + 0.5f);
+            float dx = sqrtf(rf * rf - dy * dy);
+            int inset = (int) floorf(rf - dx);
+            if (inset < 0) inset = 0;
+            int spanW = w - 2 * inset;
+            if (spanW > 0) {
+                SDL_Rect sTop = {inset, row, spanW, 1};
+                SDL_Rect dTop = {dstX + inset, dstY + row, spanW, 1};
+                SDL_BlitSurface(src, &sTop, dst, &dTop);
+
+                int botRow = h - 1 - row;
+                SDL_Rect sBot = {inset, botRow, spanW, 1};
+                SDL_Rect dBot = {dstX + inset, dstY + botRow, spanW, 1};
+                SDL_BlitSurface(src, &sBot, dst, &dBot);
+            }
+        }
+        return;
+    }
+
+    // Scaled rounded blit (used for the lifted active card: ~180x135)
+    int midH = h - 2 * radius;
+    if (midH > 0) {
+        int srcY0 = (radius * src->h) / h;
+        int srcY1 = ((h - radius) * src->h) / h;
+        SDL_Rect sMid = {0, srcY0, src->w, (srcY1 > srcY0) ? (srcY1 - srcY0) : 1};
+        SDL_Rect dMid = {dstX, dstY + radius, w, midH};
+        SDL_BlitScaled(src, &sMid, dst, &dMid);
+    }
+    float rf = (float) radius;
+    for (int row = 0; row < radius; ++row) {
+        float dy = rf - ((float) row + 0.5f);
+        float dx = sqrtf(rf * rf - dy * dy);
+        int inset = (int) floorf(rf - dx);
+        if (inset < 0) inset = 0;
+        int spanW = w - 2 * inset;
+        if (spanW > 0) {
+            int sInset = (inset * src->w) / w;
+            int sSpanW = src->w - 2 * sInset;
+            if (sSpanW < 1) sSpanW = 1;
+
+            int sTopY = (row * src->h) / h;
+            SDL_Rect sTop = {sInset, sTopY, sSpanW, 1};
+            SDL_Rect dTop = {dstX + inset, dstY + row, spanW, 1};
+            SDL_BlitScaled(src, &sTop, dst, &dTop);
+
+            int botRow = h - 1 - row;
+            int sBotY = (botRow * src->h) / h;
+            if (sBotY >= src->h) sBotY = src->h - 1;
+            SDL_Rect sBot = {sInset, sBotY, sSpanW, 1};
+            SDL_Rect dBot = {dstX + inset, dstY + botRow, spanW, 1};
+            SDL_BlitScaled(src, &sBot, dst, &dBot);
+        }
+    }
+}
+
+static void video_drawRoundedBorderHollow(SDL_Surface *dst, int x, int y, int w, int h,
+                                          int radius, int thickness, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || w <= 0 || h <= 0 || thickness <= 0 || a == 0) return;
+    int ox = x - thickness;
+    int oy = y - thickness;
+    int ow = w + 2 * thickness;
+    int oh = h + 2 * thickness;
+    int outR = radius + thickness;
+    int inR = radius;
+    float outRf = (float) outR;
+    float inRf = (float) inR;
+
+    for (int row = 0; row < oh; ++row) {
+        int py = oy + row;
+        if (py < 0 || py >= dst->h) continue;
+
+        int outInset = 0;
+        if (row < outR) {
+            float dy = outRf - ((float) row + 0.5f);
+            outInset = (int) floorf(outRf - sqrtf(fmaxf(0.0f, outRf * outRf - dy * dy)));
+        } else if (row >= oh - outR) {
+            float dy = outRf - ((float) (oh - 1 - row) + 0.5f);
+            outInset = (int) floorf(outRf - sqrtf(fmaxf(0.0f, outRf * outRf - dy * dy)));
+        }
+        int outL = ox + outInset;
+        int outRgt = ox + ow - outInset;
+
+        int inRow = row - thickness;
+        if (inRow < 0 || inRow >= h) {
+            video_fillHLineAlpha(dst, outL, outRgt, py, r, g, b, a);
+        } else {
+            int inInset = 0;
+            if (inRow < inR) {
+                float dy = inRf - ((float) inRow + 0.5f);
+                inInset = (int) floorf(inRf - sqrtf(fmaxf(0.0f, inRf * inRf - dy * dy)));
+            } else if (inRow >= h - inR) {
+                float dy = inRf - ((float) (h - 1 - inRow) + 0.5f);
+                inInset = (int) floorf(inRf - sqrtf(fmaxf(0.0f, inRf * inRf - dy * dy)));
+            }
+            int inL = x + inInset;
+            int inRgt = x + w - inInset;
+            video_fillHLineAlpha(dst, outL, inL, py, r, g, b, a);
+            video_fillHLineAlpha(dst, inRgt, outRgt, py, r, g, b, a);
+        }
+    }
+}
+
+// --- Public drawing primitives ---
+
 void video_screenBlack(void) {
     SDL_FillRect(appSurface, NULL, 0);
 }
@@ -268,35 +519,30 @@ void video_drawRectangle(int x, int y, int width, int height, Uint8 r, Uint8 g, 
     SDL_FillRect(appSurface, &rect, SDL_MapRGB(appSurface->format, r, g, b));
 }
 
-static void video_drawFocusBorderTo(SDL_Surface *dst, int x, int y, int width, int height) {
+void video_drawPillBar(int x, int y, int width, int height, Uint8 r, Uint8 g, Uint8 b) {
+    if (width <= 0 || height <= 0) return;
+    int rad = height / 2;
+    if (rad > width / 2) rad = width / 2;
+    video_drawRoundedRectAlpha(appSurface, x, y, width, height, rad, r, g, b, 255);
+}
+
+static void video_drawFocusBorderTo(SDL_Surface *dst, int x, int y, int width, int height, float glowIntensity) {
     if (dst == NULL || width <= 0 || height <= 0) return;
-    Uint32 gold = SDL_MapRGB(dst->format, 255, 186, 0);
-    Uint32 glow = SDL_MapRGB(dst->format, 255, 224, 120);
-    int b = 5;
-
-    // Hollow 5px golden border around (x, y, width, height) so cover art is never occluded during glide.
-    SDL_Rect top = {x - b, y - b, width + 2 * b, b};
-    SDL_Rect bottom = {x - b, y + height, width + 2 * b, b};
-    SDL_Rect left = {x - b, y, b, height};
-    SDL_Rect right = {x + width, y, b, height};
-    SDL_FillRect(dst, &top, gold);
-    SDL_FillRect(dst, &bottom, gold);
-    SDL_FillRect(dst, &left, gold);
-    SDL_FillRect(dst, &right, gold);
-
-    // Subtle 1px warm luminous rim on the outer edge for a soft storybook polish.
-    SDL_Rect rimTop = {x - b, y - b, width + 2 * b, 1};
-    SDL_Rect rimBot = {x - b, y + height + b - 1, width + 2 * b, 1};
-    SDL_Rect rimLeft = {x - b, y - b, 1, height + 2 * b};
-    SDL_Rect rimRight = {x + width + b - 1, y - b, 1, height + 2 * b};
-    SDL_FillRect(dst, &rimTop, glow);
-    SDL_FillRect(dst, &rimBot, glow);
-    SDL_FillRect(dst, &rimLeft, glow);
-    SDL_FillRect(dst, &rimRight, glow);
+    // Soft warm breathing outer halo when ambient glow is active
+    if (glowIntensity > 0.02f) {
+        Uint8 haloA = video_clampAlpha(35.0f + 75.0f * glowIntensity);
+        video_drawRoundedBorderHollow(dst, x - 3, y - 3, width + 6, height + 6,
+                                      CARD_CORNER_RADIUS + 3, 3, 255, 210, 80, haloA);
+    }
+    // Crisp 5px rounded golden border
+    video_drawRoundedBorderHollow(dst, x, y, width, height, CARD_CORNER_RADIUS, 5, 255, 186, 0, 255);
+    // Subtle luminous 1px outer rim
+    video_drawRoundedBorderHollow(dst, x - 4, y - 4, width + 8, height + 8,
+                                  CARD_CORNER_RADIUS + 4, 1, 255, 230, 130, 180);
 }
 
 void video_drawFocusBorder(int x, int y, int width, int height) {
-    video_drawFocusBorderTo(appSurface, x, y, width, height);
+    video_drawFocusBorderTo(appSurface, x, y, width, height, 0.0f);
 }
 
 static void video_addImageTo(SDL_Surface *dst, const char *dir, const char *name, int x, int y, int width) {
@@ -307,6 +553,23 @@ static void video_addImageTo(SDL_Surface *dst, const char *dir, const char *name
     if (image != NULL) {
         SDL_Rect dstRect = {x, y, 0, 0};
         SDL_BlitSurface(image, NULL, dst, &dstRect);
+    }
+}
+
+void video_screenAddRoundedCard(const char *dir, const char *name, int x, int y, int width, int height, int radius) {
+    if (appSurface == NULL || width <= 0 || height <= 0) return;
+    // Soft drop shadow baked into the page cache (0ms cost during gliding!)
+    video_drawRoundedRectAlpha(appSurface, x - 2, y + 4, width + 4, height + 2, radius + 2, 10, 4, 22, 95);
+    // Dark rounded card backing
+    video_drawRoundedRectAlpha(appSurface, x, y, width, height, radius, 14, 8, 24, 255);
+
+    char imagePath[640];
+    snprintf(imagePath, sizeof(imagePath), "%s%s", dir, name);
+    SDL_Surface *image = video_loadAndScaleImage(imagePath, width);
+    if (image != NULL) {
+        int drawH = (image->h < height) ? image->h : height;
+        int drawY = y + (height - drawH) / 2;
+        video_blitSurfaceRounded(image, appSurface, x, drawY, width, drawH, radius);
     }
 }
 
@@ -336,6 +599,97 @@ void video_screenWriteFont(const char *text, TTF_Font *font, SDL_Color color, in
     video_writeFontTo(appSurface, text, font, color, x, y, align);
 }
 
+void video_screenWriteFontEllipsis(const char *text, TTF_Font *font, SDL_Color color,
+                                   int x, int y, int align, int maxWidth) {
+    if (text == NULL || text[0] == '\0' || font == NULL) return;
+    if (maxWidth <= 0) {
+        video_writeFontTo(appSurface, text, font, color, x, y, align);
+        return;
+    }
+    int tw = 0, th = 0;
+    if (TTF_SizeUTF8(font, text, &tw, &th) == 0 && tw <= maxWidth) {
+        video_writeFontTo(appSurface, text, font, color, x, y, align);
+        return;
+    }
+    // Trim cleanly on UTF-8 codepoint boundaries and append "..."
+    char buf[256];
+    snprintf(buf, sizeof(buf) - 4, "%s", text);
+    size_t len = strlen(buf);
+    while (len > 1) {
+        len--;
+        // Skip UTF-8 continuation bytes (10xxxxxx)
+        while (len > 0 && ((unsigned char) buf[len] & 0xC0u) == 0x80u) {
+            len--;
+        }
+        buf[len] = '\0';
+        // Trim trailing space before ellipsis
+        size_t trim = len;
+        while (trim > 0 && buf[trim - 1] == ' ') trim--;
+        char cand[260];
+        snprintf(cand, sizeof(cand), "%.*s...", (int) trim, buf);
+        if (TTF_SizeUTF8(font, cand, &tw, &th) == 0 && tw <= maxWidth) {
+            video_writeFontTo(appSurface, cand, font, color, x, y, align);
+            return;
+        }
+    }
+    video_writeFontTo(appSurface, "...", font, color, x, y, align);
+}
+
+void video_drawPageDots(int currentPage, int totalPages, int centerX, int centerY) {
+    if (appSurface == NULL || totalPages <= 1) return;
+    UiPageDots dots;
+    ui_anim_computePageDots(currentPage, totalPages, &dots);
+    if (dots.count <= 1) return;
+
+    int spacing = 14;
+    int totalW = (dots.count - 1) * spacing;
+    // Soft matching purple capsule covering the original small chevron so dots look crisp & clean
+    video_drawRoundedRectAlpha(appSurface, centerX - totalW / 2 - 14, centerY - 9,
+                               totalW + 28, 18, 9, 37, 16, 58, 245);
+
+    int startX = centerX - totalW / 2;
+    for (int i = 0; i < dots.count; ++i) {
+        int dx = startX + i * spacing;
+        float scale = dots.dotScale[i];
+        if (i == dots.activeSlot) {
+            video_drawCircleAlpha(appSurface, dx, centerY, 4.2f, 255, 186, 0, 255);
+        } else if (scale < 0.7f) {
+            video_drawCircleAlpha(appSurface, dx, centerY, 2.0f, 175, 165, 200, 140);
+        } else {
+            video_drawCircleAlpha(appSurface, dx, centerY, 3.0f, 195, 188, 215, 195);
+        }
+    }
+}
+
+// --- Lifted active card rendering (Apple TV / Switch ~5% cozy pop) ---
+
+static void video_drawLiftedFocusCardTo(SDL_Surface *dst, int x, int y, int w, int h,
+                                        float lift, float glowIntensity) {
+    if (dst == NULL || w <= 0 || h <= 0) return;
+    int padX = (int) lroundf(4.5f * lift);
+    int padY = (int) lroundf(3.5f * lift);
+    int lx = x - padX;
+    int ly = y - padY;
+    int lw = w + 2 * padX;
+    int lh = h + 2 * padY;
+
+    // Deeper elevation shadow underneath the lifted card
+    if (lift > 0.05f) {
+        Uint8 shA = video_clampAlpha(125.0f * lift);
+        video_drawRoundedRectAlpha(dst, lx - 4, ly + 7, lw + 8, lh + 4,
+                                   CARD_CORNER_RADIUS + 4, 8, 2, 18, shA);
+    }
+    // Rounded golden border (+ breathing halo if active) + solid golden corner backing so lifted corners never show dark slivers
+    video_drawFocusBorderTo(dst, lx, ly, lw, lh, glowIntensity);
+    video_drawRoundedRectAlpha(dst, lx, ly, lw, lh, CARD_CORNER_RADIUS, 255, 186, 0, 255);
+    // Scaled lifted card cover with crisp rounded corners
+    if (focusCardSurface != NULL && focusCardValid) {
+        video_blitSurfaceRounded(focusCardSurface, dst, lx, ly, lw, lh, CARD_CORNER_RADIUS + 2);
+    }
+}
+
+// --- Status bar & HUD overlays ---
+
 static void video_showBattery(void) {
     int rawPct = app_battery_getPercentage();
     int clampedPct = 0;
@@ -361,7 +715,6 @@ static void video_showBattery(void) {
         colorBattery = colorWhite60;
         iconName = "storytellerBatteryFull.png";
     }
-    // Draw battery pinned directly onto `screen` (stays calm & steady like an iOS status bar during slides).
     video_addImageTo(screen, video_systemResDir(), iconName, 531, 2, 76);
     video_writeFontTo(screen, strBatteryPercent, fontRegular16, colorBattery, 555, 2, SDL_ALIGN_CENTER);
 }
@@ -449,6 +802,115 @@ static void video_showAppLock(void) {
     }
 }
 
+static void video_showToast(void) {
+    if (!animState.toast.active || animState.toast.slide <= 0.01f || animState.toast.text[0] == '\0') {
+        return;
+    }
+    if (strcmp(toastTextCachedStr, animState.toast.text) != 0 || toastTextCache == NULL) {
+        if (toastTextCache != NULL) {
+            SDL_FreeSurface(toastTextCache);
+            toastTextCache = NULL;
+        }
+        snprintf(toastTextCachedStr, sizeof(toastTextCachedStr), "%s", animState.toast.text);
+        if (fontBold18 != NULL) {
+            toastTextCache = TTF_RenderUTF8_Blended(fontBold18, toastTextCachedStr, colorWhite);
+        }
+    }
+    if (toastTextCache == NULL) return;
+
+    float s = animState.toast.slide;
+    int pillW = toastTextCache->w + 34;
+    if (pillW < 84) pillW = 84;
+    if (pillW > 520) pillW = 520;
+    int pillH = 34;
+    int pillX = (screen->w - pillW) / 2;
+    int pillY = (int) lroundf(-38.0f + 44.0f * s); // glides smoothly to y = 6 (cleanly covers top chevron)
+
+    // Soft drop shadow + translucent dark purple pill + warm golden hairline
+    video_drawRoundedRectAlpha(screen, pillX - 2, pillY + 3, pillW + 4, pillH + 2, 17,
+                               8, 2, 18, video_clampAlpha(105.0f * s));
+    video_drawRoundedRectAlpha(screen, pillX, pillY, pillW, pillH, 17,
+                               32, 14, 52, video_clampAlpha(232.0f * s));
+    video_drawRoundedBorderHollow(screen, pillX + 1, pillY + 1, pillW - 2, pillH - 2, 16, 2,
+                                  255, 186, 0, video_clampAlpha(220.0f * s));
+
+    SDL_SetSurfaceAlphaMod(toastTextCache, video_clampAlpha(255.0f * s));
+    SDL_Rect txtDst = {pillX + (pillW - toastTextCache->w) / 2, pillY + (pillH - toastTextCache->h) / 2 - 1, 0, 0};
+    SDL_BlitSurface(toastTextCache, NULL, screen, &txtDst);
+    SDL_SetSurfaceAlphaMod(toastTextCache, 255);
+}
+
+static void video_showHoldRing(void) {
+    if (!animState.holdRing.active || animState.holdRing.progress <= 0.01f) {
+        return;
+    }
+    int cx = animState.holdRing.cx;
+    int cy = animState.holdRing.cy;
+    float r = (float) animState.holdRing.radius;
+    float prog = animState.holdRing.progress;
+
+    // Soft circular dark-purple scrim behind the ring for high contrast on any cover
+    video_drawCircleAlpha(screen, cx, cy, r + 8.0f, 26, 12, 44, 165);
+
+    // Background track ring
+    const int trackSteps = 72;
+    for (int i = 0; i < trackSteps; ++i) {
+        float ang = (float) i * (2.0f * (float) M_PI / (float) trackSteps);
+        int px = cx + (int) lroundf(r * cosf(ang));
+        int py = cy + (int) lroundf(r * sinf(ang));
+        video_drawCircleAlpha(screen, px, py, 2.6f, 120, 105, 145, 145);
+    }
+
+    // Golden progress arc sweeping clockwise from 12 o'clock (-PI/2)
+    int arcSteps = (int) lroundf(110.0f * prog);
+    if (arcSteps < 1) arcSteps = 1;
+    for (int i = 0; i <= arcSteps; ++i) {
+        float ang = -(float) M_PI * 0.5f + ((float) i / 110.0f) * 2.0f * (float) M_PI;
+        int px = cx + (int) lroundf(r * cosf(ang));
+        int py = cy + (int) lroundf(r * sinf(ang));
+        video_drawCircleAlpha(screen, px, py, 3.3f, 255, 186, 0, 255);
+    }
+}
+
+static void video_showStarPop(void) {
+    if (!animState.starPop.active) return;
+    float p = animState.starPop.progress;
+    int cx = animState.starPop.cx;
+    int cy = animState.starPop.cy;
+
+    // Expanding warm golden halo ring
+    float ringR = 8.0f + 28.0f * p;
+    Uint8 ringA = video_clampAlpha(210.0f * (1.0f - p));
+    if (ringA > 5) {
+        const int steps = 40;
+        for (int i = 0; i < steps; ++i) {
+            float ang = (float) i * (2.0f * (float) M_PI / (float) steps);
+            int px = cx + (int) lroundf(ringR * cosf(ang));
+            int py = cy + (int) lroundf(ringR * sinf(ang));
+            video_drawCircleAlpha(screen, px, py, 1.8f, 255, 210, 60, ringA);
+        }
+    }
+    // Brief bright core sparkle when starring
+    if (animState.starPop.added && p < 0.7f) {
+        float pulse = sinf((p / 0.7f) * (float) M_PI);
+        video_drawCircleAlpha(screen, cx, cy, 4.0f + 9.0f * pulse, 255, 232, 130, video_clampAlpha(180.0f * pulse));
+    }
+}
+
+static void video_showEqualizer(void) {
+    if (!animState.ambient.eqEnabled || eqMaxH <= 0) return;
+    for (int i = 0; i < 3; ++i) {
+        int barH = (int) lroundf((float) eqMaxH * animState.ambient.eqBars[i]);
+        if (barH < 4) barH = 4;
+        if (barH > eqMaxH) barH = eqMaxH;
+        int bx = eqPosX + i * 7;
+        int by = eqPosY + (eqMaxH - barH);
+        video_drawRoundedRectAlpha(screen, bx, by, 4, barH, 2, 255, 186, 0, 235);
+    }
+}
+
+// --- Compositor ---
+
 static void video_blendDimRect(SDL_Surface *dst, int x, int y, int w, int h, Uint8 alpha) {
     if (dimOverlaySurface == NULL || alpha == 0 || w <= 0 || h <= 0) return;
     SDL_SetSurfaceAlphaMod(dimOverlaySurface, alpha);
@@ -512,6 +974,22 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 SDL_BlitSurface(appSurface, NULL, dst, &nextDst);
                 return;
             }
+            case UI_TRANS_SLIDE_UP: {
+                int offset = (int) lroundf((float) h * p);
+                SDL_Rect prevDst = {0, -offset, 0, 0};
+                SDL_Rect nextDst = {0, h - offset, 0, 0};
+                SDL_BlitSurface(prevFrameSurface, NULL, dst, &prevDst);
+                SDL_BlitSurface(appSurface, NULL, dst, &nextDst);
+                return;
+            }
+            case UI_TRANS_SLIDE_DOWN: {
+                int offset = (int) lroundf((float) h * p);
+                SDL_Rect prevDst = {0, offset, 0, 0};
+                SDL_Rect nextDst = {0, offset - h, 0, 0};
+                SDL_BlitSurface(prevFrameSurface, NULL, dst, &prevDst);
+                SDL_BlitSurface(appSurface, NULL, dst, &nextDst);
+                return;
+            }
             case UI_TRANS_CROSSFADE: {
                 SDL_BlitSurface(prevFrameSurface, NULL, dst, NULL);
                 Uint8 alpha = video_clampAlpha(255.0f * p);
@@ -522,6 +1000,11 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_NONE);
                 return;
             }
+            case UI_TRANS_FADE_TO_BLACK: {
+                SDL_BlitSurface(prevFrameSurface, NULL, dst, NULL);
+                video_blendDimRect(dst, 0, 0, w, h, video_clampAlpha(255.0f * p));
+                return;
+            }
             case UI_TRANS_ZOOM_IN: {
                 UiRect full = {0, 0, w, h};
                 UiRect cur = ui_rect_lerp(animState.transition.heroRect, full, p);
@@ -530,10 +1013,10 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 SDL_BlitSurface(prevFrameSurface, NULL, dst, NULL);
                 video_blendDimRect(dst, 0, 0, w, h, video_clampAlpha(140.0f * p));
                 if (p < 0.85f) {
-                    video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h);
+                    video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h, 0.0f);
                 }
-                SDL_Rect dstRect = {cur.x, cur.y, cur.w, cur.h};
-                SDL_BlitScaled(appSurface, NULL, dst, &dstRect);
+                int rad = (int) lroundf((float) CARD_CORNER_RADIUS * (1.0f - p));
+                video_blitSurfaceRounded(appSurface, dst, cur.x, cur.y, cur.w, cur.h, rad);
                 return;
             }
             case UI_TRANS_ZOOM_OUT: {
@@ -544,10 +1027,10 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 SDL_BlitSurface(appSurface, NULL, dst, NULL);
                 video_blendDimRect(dst, 0, 0, w, h, video_clampAlpha(140.0f * (1.0f - p)));
                 if (p > 0.15f) {
-                    video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h);
+                    video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h, 0.0f);
                 }
-                SDL_Rect dstRect = {cur.x, cur.y, cur.w, cur.h};
-                SDL_BlitScaled(prevFrameSurface, NULL, dst, &dstRect);
+                int rad = (int) lroundf((float) CARD_CORNER_RADIUS * p);
+                video_blitSurfaceRounded(prevFrameSurface, dst, cur.x, cur.y, cur.w, cur.h, rad);
                 return;
             }
             default:
@@ -555,11 +1038,19 @@ static void video_composeBaseTo(SDL_Surface *dst) {
         }
     }
 
-    if (animState.focus.active && focusBackdropSurface != NULL) {
+    // Active focus glide, lift pop, or ambient breathing glow on the 9-tile shelf
+    if (focusBackdropSurface != NULL &&
+        (animState.focus.active || animState.focus.liftActive || animState.ambient.glowActive)) {
         SDL_BlitSurface(focusBackdropSurface, NULL, dst, NULL);
-        int fx = (int) lroundf(animState.focus.x.value);
-        int fy = (int) lroundf(animState.focus.y.value);
-        video_drawFocusBorderTo(dst, fx, fy, animState.focus.w, animState.focus.h);
+        if (animState.focus.active) {
+            int fx = (int) lroundf(animState.focus.x.value);
+            int fy = (int) lroundf(animState.focus.y.value);
+            video_drawFocusBorderTo(dst, fx, fy, animState.focus.w, animState.focus.h, animState.ambient.glowIntensity);
+        } else if (focusCardValid) {
+            video_drawLiftedFocusCardTo(dst, focusCardTargetRect.x, focusCardTargetRect.y,
+                                        focusCardTargetRect.w, focusCardTargetRect.h,
+                                        animState.focus.lift.value, animState.ambient.glowIntensity);
+        }
         return;
     }
 
@@ -579,9 +1070,17 @@ static void video_presentFrame(void) {
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
     video_composeBaseTo(screen);
-    video_showBattery();
-    video_showAppLock();
-    video_showBar();
+
+    bool fadingDark = animState.transition.active && animState.transition.type == UI_TRANS_FADE_TO_BLACK;
+    if (!fadingDark) {
+        video_showBattery();
+        video_showEqualizer();
+        video_showStarPop();
+        video_showAppLock();
+        video_showHoldRing();
+        video_showToast();
+        video_showBar();
+    }
 
     SDL_RenderClear(renderer);
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
@@ -613,6 +1112,8 @@ void video_anim_setEnabled(bool enabled) {
     ui_anim_setEnabled(&animState, enabled);
     if (!enabled) {
         pendingTransType = UI_TRANS_NONE;
+        fadeToBlackActive = false;
+        fadeToBlackCallback = NULL;
     }
 }
 
@@ -624,16 +1125,65 @@ bool video_anim_isActive(void) {
     return hal_display_isEnabled() && ui_anim_isActive(&animState);
 }
 
+bool video_anim_isAmbientActive(void) {
+    return hal_display_isEnabled() && ui_anim_isAmbientActive(&animState);
+}
+
+void video_anim_cancelFadeToBlack(void) {
+    if (fadeToBlackActive) {
+        fadeToBlackActive = false;
+        fadeToBlackCallback = NULL;
+        if (animState.transition.active && animState.transition.type == UI_TRANS_FADE_TO_BLACK) {
+            ui_anim_cancelTransition(&animState);
+        }
+    }
+}
+
+bool video_anim_isFadingToBlack(void) {
+    return fadeToBlackActive;
+}
+
+void video_anim_startFadeToBlack(uint32_t durationMs, void (*onComplete)(void)) {
+    if (!animState.enabled || !hal_display_isEnabled() || prevFrameSurface == NULL || durationMs == 0u) {
+        fadeToBlackActive = false;
+        fadeToBlackCallback = NULL;
+        video_displayBlackScreen();
+        hal_display_setScreen(false);
+        if (onComplete != NULL) onComplete();
+        return;
+    }
+    video_composeBaseTo(prevFrameSurface);
+    pendingTransType = UI_TRANS_NONE;
+    fadeToBlackActive = true;
+    fadeToBlackCallback = onComplete;
+    ui_anim_setAmbientGlow(&animState, false, SDL_GetTicks());
+    ui_anim_setAmbientEq(&animState, false, SDL_GetTicks());
+    UiRect empty = {0, 0, 0, 0};
+    ui_anim_startTransition(&animState, UI_TRANS_FADE_TO_BLACK, SDL_GetTicks(), durationMs, empty);
+    video_presentFrame();
+}
+
 void video_anim_cancelAll(void) {
     pendingTransType = UI_TRANS_NONE;
+    fadeToBlackActive = false;
+    fadeToBlackCallback = NULL;
     ui_anim_cancelTransition(&animState);
     ui_anim_focusCancel(&animState);
+    focusCardValid = false;
     animState.screenBounce.active = false;
     animState.screenBounce.offset = 0.0f;
     animState.hud.barNudge.active = false;
     animState.hud.barNudge.offset = 0.0f;
     animState.hud.lockWiggle.active = false;
     animState.hud.lockWiggle.offset = 0.0f;
+    animState.toast.active = false;
+    animState.toast.slide = 0.0f;
+    animState.starPop.active = false;
+    animState.holdRing.active = false;
+    animState.ambient.glowActive = false;
+    animState.ambient.glowEnabled = false;
+    animState.ambient.glowIntensity = 0.0f;
+    animState.ambient.eqEnabled = false;
     ui_spring_setTarget(&animState.hud.barSlide, animState.hud.barSlide.target, true);
     ui_spring_setTarget(&animState.hud.barFill, animState.hud.barFill.target, true);
     ui_spring_setTarget(&animState.hud.lockSlide, animState.hud.lockSlide.target, true);
@@ -643,12 +1193,11 @@ void video_anim_cancelAll(void) {
 }
 
 void video_anim_prepareZoom(UiTransitionType type, UiRect heroRect, uint32_t durationMs) {
+    video_anim_cancelFadeToBlack();
     if (!animState.enabled || !hal_display_isEnabled() || prevFrameSurface == NULL || type == UI_TRANS_NONE) {
         pendingTransType = UI_TRANS_NONE;
         return;
     }
-    // Capture the exact currently displayed composition so even interrupted transitions
-    // continue seamlessly from their on-screen pixels!
     video_composeBaseTo(prevFrameSurface);
     pendingTransType = type;
     pendingTransDurationMs = durationMs;
@@ -666,21 +1215,68 @@ void video_anim_setFocusBackdropFromApp(void) {
     }
 }
 
+void video_anim_captureFocusCard(int x, int y, int w, int h) {
+    if (appSurface == NULL || w <= 0 || h <= 0) {
+        focusCardValid = false;
+        return;
+    }
+    if (focusCardSurface == NULL || focusCardSurface->w != w || focusCardSurface->h != h) {
+        if (focusCardSurface != NULL) {
+            SDL_FreeSurface(focusCardSurface);
+        }
+        focusCardSurface = SDL_CreateRGBSurface(0, w, h, 32, 0, 0, 0, 0);
+    }
+    if (focusCardSurface == NULL) {
+        focusCardValid = false;
+        return;
+    }
+    SDL_Rect srcRect = {x, y, w, h};
+    SDL_BlitSurface(appSurface, &srcRect, focusCardSurface, NULL);
+    focusCardTargetRect.x = x;
+    focusCardTargetRect.y = y;
+    focusCardTargetRect.w = w;
+    focusCardTargetRect.h = h;
+    focusCardValid = true;
+}
+
+void video_anim_drawRestingFocusCard(int x, int y, int w, int h) {
+    video_drawLiftedFocusCardTo(appSurface, x, y, w, h, 1.0f, 0.0f);
+}
+
 void video_anim_focusGlide(int fromX, int fromY, int toX, int toY, int w, int h) {
     if (!animState.enabled || !hal_display_isEnabled()) {
         ui_anim_focusCancel(&animState);
         return;
     }
-    ui_anim_focusMove(&animState, fromX, fromY, toX, toY, w, h, SDL_GetTicks());
+    uint32_t nowMs = SDL_GetTicks();
+    ui_anim_touchActivity(&animState, nowMs);
+    ui_anim_focusMove(&animState, fromX, fromY, toX, toY, w, h, nowMs);
+}
+
+void video_anim_focusLandLift(int x, int y, int w, int h) {
+    focusCardTargetRect.x = x;
+    focusCardTargetRect.y = y;
+    focusCardTargetRect.w = w;
+    focusCardTargetRect.h = h;
+    if (!animState.enabled || !hal_display_isEnabled()) {
+        ui_anim_focusCancel(&animState);
+        return;
+    }
+    uint32_t nowMs = SDL_GetTicks();
+    ui_anim_touchActivity(&animState, nowMs);
+    ui_anim_focusTriggerLift(&animState, nowMs);
 }
 
 void video_anim_focusCancel(void) {
     ui_anim_focusCancel(&animState);
+    focusCardValid = false;
 }
 
 void video_anim_triggerScreenBounce(int dirX) {
     if (!animState.enabled || !hal_display_isEnabled()) return;
-    ui_anim_triggerScreenBounce(&animState, dirX, SDL_GetTicks());
+    uint32_t nowMs = SDL_GetTicks();
+    ui_anim_touchActivity(&animState, nowMs);
+    ui_anim_triggerScreenBounce(&animState, dirX, nowMs);
     video_presentFrame();
 }
 
@@ -690,29 +1286,79 @@ void video_anim_triggerLockWiggle(void) {
     video_presentFrame();
 }
 
+void video_anim_showToast(const char *text, uint32_t holdMs) {
+    if (!animState.enabled || !hal_display_isEnabled()) return;
+    ui_anim_showToast(&animState, text, holdMs, SDL_GetTicks());
+    video_presentFrame();
+}
+
+void video_anim_setHoldRing(bool active, int cx, int cy, int radius, float progress) {
+    bool wasActive = animState.holdRing.active;
+    float prevProg = animState.holdRing.progress;
+    ui_anim_setHoldRing(&animState, active, cx, cy, radius, progress);
+    if (hal_display_isEnabled() && (active || wasActive) &&
+        (active != wasActive || fabsf(progress - prevProg) >= 0.015f)) {
+        video_presentFrame();
+    }
+}
+
+void video_anim_triggerStarPop(int cx, int cy, bool added) {
+    if (!animState.enabled || !hal_display_isEnabled()) return;
+    ui_anim_triggerStarPop(&animState, cx, cy, added, SDL_GetTicks());
+    video_presentFrame();
+}
+
+void video_anim_setAmbientGlow(bool enabled) {
+    ui_anim_setAmbientGlow(&animState, enabled, SDL_GetTicks());
+}
+
+void video_anim_touchActivity(void) {
+    ui_anim_touchActivity(&animState, SDL_GetTicks());
+}
+
+void video_anim_setAmbientEq(bool enabled, int x, int y, int height) {
+    eqPosX = x;
+    eqPosY = y;
+    eqMaxH = height;
+    ui_anim_setAmbientEq(&animState, enabled, SDL_GetTicks());
+}
+
 void video_anim_tick(void) {
     if (!hal_display_isEnabled()) {
-        if (ui_anim_isActive(&animState)) {
+        if (ui_anim_isActive(&animState) || ui_anim_isAmbientActive(&animState)) {
             video_anim_cancelAll();
         }
         return;
     }
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
-    if (!ui_anim_isActive(&animState)) {
+    bool highRate = ui_anim_isActive(&animState);
+    bool ambientOnly = !highRate && ui_anim_isAmbientActive(&animState);
+    if (!highRate && !ambientOnly) {
         return;
     }
-    // On non-VSync/software renderers, cap animation cadence near 60Hz so we don't busy-spin.
-    if (lastAnimPresentMs != 0 && (nowMs - lastAnimPresentMs) < 12u) {
+    if (highRate && lastAnimPresentMs != 0 && (nowMs - lastAnimPresentMs) < 12u) {
         SDL_Delay(12u - (nowMs - lastAnimPresentMs));
         nowMs = SDL_GetTicks();
     }
     if (ui_anim_tick(&animState, nowMs)) {
         video_presentFrame();
+        if (fadeToBlackActive && !animState.transition.active) {
+            void (*cb)(void) = fadeToBlackCallback;
+            fadeToBlackActive = false;
+            fadeToBlackCallback = NULL;
+            video_screenBlack();
+            hal_display_setScreen(false);
+            if (cb != NULL) cb();
+        }
     }
 }
 
 void video_displayImage(const char *dir, const char *name) {
+    video_anim_setAmbientGlow(false);
+    video_anim_setAmbientEq(false, 0, 0, 0);
+    video_anim_focusCancel();
+
     char imagePath[640];
     snprintf(imagePath, sizeof(imagePath), "%s%s", dir, name);
 
@@ -754,7 +1400,6 @@ void video_displayBootSplash(void) {
         }
         free(verStr);
     }
-    // Mirror boot splash into appSurface so boot -> first screen cross-fades cleanly!
     if (appSurface != NULL) {
         SDL_BlitSurface(screen, NULL, appSurface, NULL);
     }
@@ -762,7 +1407,6 @@ void video_displayBootSplash(void) {
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
-    lastAnimPresentMs = SDL_GetTicks();
 }
 
 SDL_Surface *video_createAppSnapshot(void) {
@@ -837,6 +1481,10 @@ void video_audio_quit(void) {
             surfaceCache[i].surface = NULL;
         }
     }
+    if (toastTextCache) {
+        SDL_FreeSurface(toastTextCache);
+        toastTextCache = NULL;
+    }
     if (fontBold24) TTF_CloseFont(fontBold24);
     if (fontBold20) TTF_CloseFont(fontBold20);
     if (fontBold18) TTF_CloseFont(fontBold18);
@@ -848,6 +1496,7 @@ void video_audio_quit(void) {
     mp3_reader_quit();
 
     if (dimOverlaySurface) SDL_FreeSurface(dimOverlaySurface);
+    if (focusCardSurface) SDL_FreeSurface(focusCardSurface);
     if (focusBackdropSurface) SDL_FreeSurface(focusBackdropSurface);
     if (prevFrameSurface) SDL_FreeSurface(prevFrameSurface);
     if (appSurface) SDL_FreeSurface(appSurface);

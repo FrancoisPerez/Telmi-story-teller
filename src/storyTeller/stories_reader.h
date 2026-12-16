@@ -25,6 +25,7 @@ bool stories_home(void);
 void stories_jumpPage(int direction);
 void stories_jumpCategory(int direction);
 bool stories_canClearCurrentSave(void);
+bool stories_getClearSaveRingPos(int *outX, int *outY);
 void stories_clearCurrentSave(void);
 void stories_sleepTimer_arm(void);
 
@@ -32,5 +33,6 @@ void stories_toggleFavorite(void);
 void stories_jumpNextFavorite(void);
 void stories_jumpNextInProgress(void);
 void stories_pickRandom(void);
+bool stories_isSurpriseShuffling(void);
 
 #endif // STORYTELLER_STORIES_READER_H__
