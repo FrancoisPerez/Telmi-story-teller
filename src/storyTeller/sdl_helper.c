@@ -399,7 +399,7 @@ static void video_showBar(void) {
 
     const char *imageName = (animState.hud.barKind == UI_HUD_BAR_BRIGHTNESS)
         ? "storytellerBrightnessBar.png"
-        : "storytellerVolumeBar.png";
+        : "storyTellerVolumeBar.png";
 
     int xOff = (int) lroundf((animState.hud.barSlide.value - 1.0f) * 72.0f);
     int yOff = (int) lroundf(animState.hud.barNudge.offset);
