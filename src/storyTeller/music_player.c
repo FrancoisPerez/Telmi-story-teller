@@ -752,5 +752,6 @@ void musicplayer_init(void) {
 
     musicplayer_loadState();
     musicplayer_loadSession();
+    video_anim_prepareTransition(UI_TRANS_CROSSFADE, 220);
     musicplayer_load();
 }

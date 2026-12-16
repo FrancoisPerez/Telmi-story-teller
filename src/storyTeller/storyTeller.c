@@ -89,7 +89,7 @@ int main(int argc, char *argv[]) {
             forceRefreshScreen = true;
         }
 
-        int pollTimeoutMs = video_anim_isActive() ? 1 : (hal_display_isEnabled() ? 20 : 50);
+        int pollTimeoutMs = video_anim_isActive() ? 0 : (hal_display_isEnabled() ? 20 : 50);
         HalKeyEvent ev;
         if (hal_input_poll(pollTimeoutMs, &ev)) {
             if (ev.action == HAL_KEY_QUIT) {
@@ -258,6 +258,7 @@ int main(int argc, char *argv[]) {
     }
 
 exit_loop:
+    stories_preloadWait();
     hal_input_quit();
     app_save();
     hal_display_setScreen(true);

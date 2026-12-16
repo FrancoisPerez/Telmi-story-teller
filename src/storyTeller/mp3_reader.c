@@ -304,6 +304,9 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
 
     size_t done = 0;
     int result = mpg123_decode(mpgPoolHandle, NULL, 0, stream, (size_t) len, &done);
+    if (result == MPG123_NEW_FORMAT && done == 0) {
+        result = mpg123_decode(mpgPoolHandle, NULL, 0, stream, (size_t) len, &done);
+    }
     if (result == MPG123_OK || result == MPG123_NEW_FORMAT) {
         if (done > 0) {
             AudioDspResult dspRes = audio_dsp_processPcm(&audioDsp, stream, done, len, MP3_AUDIO_CHANNELS);

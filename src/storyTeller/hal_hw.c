@@ -386,7 +386,8 @@ bool hal_input_poll(int timeoutMs, HalKeyEvent *outEvent) {
     outEvent->button = HAL_BTN_NONE;
 
     SDL_Event ev;
-    if (!SDL_WaitEventTimeout(&ev, timeoutMs)) {
+    int hasEv = (timeoutMs <= 0) ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, timeoutMs);
+    if (!hasEv) {
         return false;
     }
     if (ev.type == SDL_QUIT) {

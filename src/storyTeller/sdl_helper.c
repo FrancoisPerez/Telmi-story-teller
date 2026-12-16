@@ -45,6 +45,14 @@ static UiAnimState animState;
 static UiTransitionType pendingTransType = UI_TRANS_NONE;
 static uint32_t pendingTransDurationMs = 0;
 static UiRect pendingTransHeroRect = {0, 0, 0, 0};
+static uint32_t lastAnimPresentMs = 0;
+
+static Uint8 video_clampAlpha(float v) {
+    long a = lroundf(v);
+    if (a < 0) return 0;
+    if (a > 255) return 255;
+    return (Uint8) a;
+}
 
 static char sysResDir[512] = "";
 static char thumbCacheDir[512] = "";
@@ -433,7 +441,7 @@ static void video_showAppLock(void) {
     if (image != NULL) {
         int yOff = (int) lroundf((animState.hud.lockSlide.value - 1.0f) * 44.0f);
         int xOff = (int) lroundf(animState.hud.lockWiggle.offset);
-        Uint8 alpha = (Uint8) lroundf(animState.hud.lockSlide.value * 255.0f);
+        Uint8 alpha = video_clampAlpha(animState.hud.lockSlide.value * 255.0f);
         SDL_SetSurfaceAlphaMod(image, alpha);
         SDL_Rect dstRect = {xOff, yOff, 0, 0};
         SDL_BlitSurface(image, NULL, screen, &dstRect);
@@ -464,7 +472,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 if (nextX > 0) {
                     SDL_Rect prevDst = {prevX, 0, 0, 0};
                     SDL_BlitSurface(prevFrameSurface, NULL, dst, &prevDst);
-                    video_blendDimRect(dst, 0, 0, nextX, h, (Uint8) lroundf(90.0f * p));
+                    video_blendDimRect(dst, 0, 0, nextX, h, video_clampAlpha(90.0f * p));
                     if (nextX >= 2) {
                         video_blendDimRect(dst, nextX - 2, 0, 2, h, 70);
                     }
@@ -479,7 +487,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 if (prevX > 0) {
                     SDL_Rect nextDst = {nextX, 0, 0, 0};
                     SDL_BlitSurface(appSurface, NULL, dst, &nextDst);
-                    video_blendDimRect(dst, 0, 0, prevX, h, (Uint8) lroundf(90.0f * (1.0f - p)));
+                    video_blendDimRect(dst, 0, 0, prevX, h, video_clampAlpha(90.0f * (1.0f - p)));
                     if (prevX >= 2) {
                         video_blendDimRect(dst, prevX - 2, 0, 2, h, 70);
                     }
@@ -506,7 +514,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
             }
             case UI_TRANS_CROSSFADE: {
                 SDL_BlitSurface(prevFrameSurface, NULL, dst, NULL);
-                Uint8 alpha = (Uint8) lroundf(255.0f * p);
+                Uint8 alpha = video_clampAlpha(255.0f * p);
                 SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_BLEND);
                 SDL_SetSurfaceAlphaMod(appSurface, alpha);
                 SDL_BlitSurface(appSurface, NULL, dst, NULL);
@@ -520,7 +528,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 if (cur.w < 1) cur.w = 1;
                 if (cur.h < 1) cur.h = 1;
                 SDL_BlitSurface(prevFrameSurface, NULL, dst, NULL);
-                video_blendDimRect(dst, 0, 0, w, h, (Uint8) lroundf(140.0f * p));
+                video_blendDimRect(dst, 0, 0, w, h, video_clampAlpha(140.0f * p));
                 if (p < 0.85f) {
                     video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h);
                 }
@@ -534,7 +542,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
                 if (cur.w < 1) cur.w = 1;
                 if (cur.h < 1) cur.h = 1;
                 SDL_BlitSurface(appSurface, NULL, dst, NULL);
-                video_blendDimRect(dst, 0, 0, w, h, (Uint8) lroundf(140.0f * (1.0f - p)));
+                video_blendDimRect(dst, 0, 0, w, h, video_clampAlpha(140.0f * (1.0f - p)));
                 if (p > 0.15f) {
                     video_drawFocusBorderTo(dst, cur.x, cur.y, cur.w, cur.h);
                 }
@@ -579,6 +587,7 @@ static void video_presentFrame(void) {
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
+    lastAnimPresentMs = SDL_GetTicks();
 }
 
 void video_applyToVideo(void) {
@@ -621,6 +630,16 @@ void video_anim_cancelAll(void) {
     ui_anim_focusCancel(&animState);
     animState.screenBounce.active = false;
     animState.screenBounce.offset = 0.0f;
+    animState.hud.barNudge.active = false;
+    animState.hud.barNudge.offset = 0.0f;
+    animState.hud.lockWiggle.active = false;
+    animState.hud.lockWiggle.offset = 0.0f;
+    ui_spring_setTarget(&animState.hud.barSlide, animState.hud.barSlide.target, true);
+    ui_spring_setTarget(&animState.hud.barFill, animState.hud.barFill.target, true);
+    ui_spring_setTarget(&animState.hud.lockSlide, animState.hud.lockSlide.target, true);
+    if (animState.hud.barSlide.value <= 0.01f) {
+        animState.hud.barKind = UI_HUD_BAR_NONE;
+    }
 }
 
 void video_anim_prepareZoom(UiTransitionType type, UiRect heroRect, uint32_t durationMs) {
@@ -680,6 +699,14 @@ void video_anim_tick(void) {
     }
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
+    if (!ui_anim_isActive(&animState)) {
+        return;
+    }
+    // On non-VSync/software renderers, cap animation cadence near 60Hz so we don't busy-spin.
+    if (lastAnimPresentMs != 0 && (nowMs - lastAnimPresentMs) < 12u) {
+        SDL_Delay(12u - (nowMs - lastAnimPresentMs));
+        nowMs = SDL_GetTicks();
+    }
     if (ui_anim_tick(&animState, nowMs)) {
         video_presentFrame();
     }
@@ -735,6 +762,7 @@ void video_displayBootSplash(void) {
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
+    lastAnimPresentMs = SDL_GetTicks();
 }
 
 SDL_Surface *video_createAppSnapshot(void) {
