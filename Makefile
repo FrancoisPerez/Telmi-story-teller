@@ -44,7 +44,7 @@ include ./src/common/commands.mk
 
 ###########################################################
 
-.PHONY: all version core apps external release clean deepclean git-clean with-toolchain patch lib test
+.PHONY: all version core apps external release clean deepclean git-clean with-toolchain patch lib test test-unit sim
 
 all: dist
 
@@ -140,6 +140,47 @@ test:
 	@mkdir -p $(BUILD_TEST_DIR)/infoPanel_test_data && cd $(TEST_SRC_DIR) && BUILD_DIR=$(BUILD_TEST_DIR)/ make dev
 	@cp -R $(TEST_SRC_DIR)/infoPanel_test_data $(BUILD_TEST_DIR)/
 	cd $(BUILD_TEST_DIR) && ./test
+
+test-unit:
+	@mkdir -p $(BUILD_TEST_DIR)
+	gcc -Wall -Wextra -Werror -std=gnu18 \
+		-I$(SRC_DIR)/storyTeller -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
+		$(TEST_SRC_DIR)/unit/test_storyteller_modules.c \
+		$(SRC_DIR)/storyTeller/hal_paths.c \
+		$(SRC_DIR)/storyTeller/time_util.c \
+		$(SRC_DIR)/storyTeller/audio_dsp.c \
+		$(SRC_DIR)/storyTeller/thumb_cache.c \
+		$(SRC_DIR)/storyTeller/nodes_index.c \
+		$(SRC_DIR)/storyTeller/music_meta.c \
+		$(SRC_DIR)/storyTeller/battery_guard.c \
+		$(SRC_DIR)/storyTeller/app_parameters.c \
+		-c
+	@mv -f *.o $(BUILD_TEST_DIR)/
+	gcc -std=gnu18 -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
+		-c $(SRC_DIR)/common/utils/file.c -o $(BUILD_TEST_DIR)/file.o
+	gcc -std=gnu18 -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
+		-c $(SRC_DIR)/common/utils/str.c -o $(BUILD_TEST_DIR)/str.o
+	gcc -std=gnu18 -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
+		-c $(SRC_DIR)/common/utils/log.c -o $(BUILD_TEST_DIR)/log.o
+	gcc -std=gnu18 -I$(INCLUDE_DIR) \
+		-c $(INCLUDE_DIR)/cjson/cJSON.c -o $(BUILD_TEST_DIR)/cJSON.o
+	gcc $(BUILD_TEST_DIR)/*.o -lm -o $(BUILD_TEST_DIR)/test_storyteller_modules
+	$(BUILD_TEST_DIR)/test_storyteller_modules
+
+sim:
+	@mkdir -p $(BUILD_TEST_DIR)/sim
+	gcc -Wall -Wextra -std=gnu18 -DPLATFORM_LINUX -DONION_VERSION="\"$(VERSION)\"" \
+		-I$(SRC_DIR)/storyTeller -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
+		$(shell pkg-config --cflags sdl2 SDL2_image SDL2_ttf SDL2_gfx libmpg123) \
+		$(wildcard $(SRC_DIR)/storyTeller/*.c) \
+		$(SRC_DIR)/common/utils/file.c \
+		$(SRC_DIR)/common/utils/str.c \
+		$(SRC_DIR)/common/utils/log.c \
+		$(INCLUDE_DIR)/cjson/cJSON.c \
+		$(shell pkg-config --libs sdl2 SDL2_image SDL2_ttf SDL2_gfx libmpg123) \
+		-lpthread -lm -o $(BUILD_TEST_DIR)/sim/storyTeller_sim
+	@echo "Built desktop simulator: $(BUILD_TEST_DIR)/sim/storyTeller_sim"
+	@echo "Run with: TELMI_SDCARD=/path/to/sdcard $(BUILD_TEST_DIR)/sim/storyTeller_sim"
 
 static-analysis:
 	@cd $(ROOT_DIR) && cppcheck -I $(INCLUDE_DIR) --enable=all $(SRC_DIR)

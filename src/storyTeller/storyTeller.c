@@ -1,75 +1,44 @@
-#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
-#include "system/system.h"
-#include "system/keymap_hw.h"
-#include "system/settings.h"
-#include "system/settings_sync.h"
-#include "system/display.h"
-#include "system/device_model.h"
-
-#include "./logs_helper.h"
-#include "./time_helper.h"
-#include "./app_lock.h"
-#include "./app_brightness.h"
-#include "./app_volume.h"
-#include "./app_autosleep.h"
-#include "./sdl_helper.h"
-#include "./app_selector.h"
-#include "./app_parameters.h"
-#include "./app_haptics.h"
-#include "./headphone.h"
-#include "./hall_sensor.h"
-
-// for ev.value
-#define RELEASED 0
-#define PRESSED 1
-#define REPEAT 2
-
-// Global Variables
-static int input_fd;
-static struct input_event ev;
-static struct pollfd fds[1];
-
-bool keyinput_isValid(void) {
-    read(input_fd, &ev, sizeof(ev));
-
-    if (ev.type != EV_KEY || ev.value > REPEAT) {
-        return false;
-    }
-
-    return true;
-}
+#include "app_parameters.h"
+#include "app_selector.h"
+#include "app_state.h"
+#include "hal_hw.h"
+#include "mp3_reader.h"
+#include "sdl_helper.h"
+#include "stories_reader.h"
+#include "time_util.h"
 
 int main(int argc, char *argv[]) {
-    srand(time(NULL));
-    display_init();
+    (void) argc;
+    (void) argv;
+    srand((unsigned int) time(NULL));
+
+    hal_display_init();
     video_audio_init();
-    settings_init();
-    getDeviceModel();
-    {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "DEVICE_ID=%d", DEVICE_ID);
-        writeLog("storyTeller", msg);
-    }
+
+    // Frame 0: render boot splash immediately inside storyTeller (single-process fast boot)
+    // while pre-scanning Stories/ + Saves/ on a background worker thread!
+    video_displayBootSplash();
+    stories_preloadStart();
+
+    hal_settings_init();
+    hal_hw_initModel();
     parameters_init();
     audio_setLoudnessBoost(parameters_getAudioLoudnessBoost());
-    haptics_init();
-    headphone_init();
-    hall_init();
-    settings_setVolume(parameters_getAudioVolumeValidation(parameters_getAudioVolumeStartup()), true);
-    settings_setBrightness(parameters_getScreenBrightnessStartup(), true, false);
+    hal_haptics_init();
+    hal_headphone_init();
+    hal_hall_init();
 
+    hal_settings_setVolume(parameters_getAudioVolumeValidation(parameters_getAudioVolumeStartup()), true);
+    hal_settings_setBrightness(parameters_getScreenBrightnessStartup(), true, false);
     autosleep_init(parameters_getScreenOnInactivityTime(), parameters_getScreenOffInactivityTime());
-    app_init();
 
-    input_fd = open("/dev/input/event0", O_RDONLY);
-    memset(&fds, 0, sizeof(fds));
-    fds[0].fd = input_fd;
-    fds[0].events = POLLIN;
+    app_init();
+    hal_input_init();
 
     bool isMenuPressed = false;
     bool menuPreventDefault = false;
@@ -97,61 +66,65 @@ int main(int argc, char *argv[]) {
         app_volume_enforceCap();
         app_update();
         audio_syncPowerState();
-        if (headphone_check()) {
+
+        if (hal_headphone_checkDisconnect()) {
             app_pauseIfPlaying();
         }
-        int hallEvent = hall_check();
-        if (hallEvent == HALL_EVENT_CLOSED) {
-            if (display_enabled) {
-                display_setScreen(false);
+        int hallEvent = hal_hall_check();
+        if (hallEvent == HAL_HALL_CLOSED) {
+            if (hal_display_isEnabled()) {
+                hal_display_setScreen(false);
             }
             if (parameters_getAutoLockDuringPlayback() && audio_isPlaying() && !audio_isPaused()) {
                 applock_autoLockSilent();
             }
-        } else if (hallEvent == HALL_EVENT_OPENED) {
+        } else if (hallEvent == HAL_HALL_OPENED) {
             autosleep_keepAwake();
             if (!audio_isPlaying() || audio_isPaused()) {
                 applock_autoUnlockIfAuto();
             }
-            display_setScreen(true);
+            hal_display_setScreen(true);
             forceRefreshScreen = true;
         }
 
-        int pollTimeoutMs = display_enabled ? 20 : 50;
-        if (poll(fds, 1, pollTimeoutMs) > 0) {
-            if (!keyinput_isValid()) {
-                continue;
+        int pollTimeoutMs = hal_display_isEnabled() ? 20 : 50;
+        HalKeyEvent ev;
+        if (hal_input_poll(pollTimeoutMs, &ev)) {
+            if (ev.action == HAL_KEY_QUIT) {
+                goto exit_loop;
             }
-            switch (ev.value) {
-                case PRESSED:
-                    switch (ev.code) {
-                        case HW_BTN_MENU:
+            switch (ev.action) {
+                case HAL_KEY_PRESSED:
+                    switch (ev.button) {
+                        case HAL_BTN_MENU:
                             isMenuPressed = true;
                             forceRefreshScreen = applock_startTimer() || forceRefreshScreen;
                             if (applock_isLocked()) {
                                 menuPreventDefault = true;
                             }
                             break;
-                        case HW_BTN_POWER:
+                        case HAL_BTN_POWER:
                             if (!applock_isLocked()) {
                                 startPowerPressedTime = get_time();
                                 startPowerPressed = true;
                             }
                             break;
-                        case HW_BTN_START:
-                        case HW_BTN_SELECT:
+                        case HAL_BTN_START:
+                        case HAL_BTN_SELECT:
                             if (!applock_isLocked() && app_canClearCurrentSave()) {
                                 startHoldPressedTime = get_time();
                                 startHoldPressed = true;
                                 startHoldTriggered = false;
                             }
                             break;
+                        default:
+                            break;
                     }
                     break;
 
-                case RELEASED:
+                case HAL_KEY_RELEASED:
                     if (applock_isLocked()) {
-                        if (ev.code == HW_BTN_MENU) {
+                        if (ev.button == HAL_BTN_MENU) {
                             isMenuPressed = false;
                             menuPreventDefault = false;
                             forceRefreshScreen = applock_stopTimer() || forceRefreshScreen;
@@ -160,11 +133,11 @@ int main(int argc, char *argv[]) {
                     }
                     autosleep_keepAwake();
                     app_onUserActivity();
-                    switch (ev.code) {
-                        case HW_BTN_POWER:
+                    switch (ev.button) {
+                        case HAL_BTN_POWER:
                             startPowerPressed = false;
                             break;
-                        case HW_BTN_MENU:
+                        case HAL_BTN_MENU:
                             if (!menuPreventDefault) {
                                 app_menu();
                             }
@@ -172,28 +145,20 @@ int main(int argc, char *argv[]) {
                             menuPreventDefault = false;
                             forceRefreshScreen = applock_stopTimer() || forceRefreshScreen;
                             break;
-                        case HW_BTN_LEFT:
-                            if (time_wait()) {
-                                app_previous();
-                            }
+                        case HAL_BTN_LEFT:
+                            if (time_wait()) app_previous();
                             break;
-                        case HW_BTN_RIGHT:
-                            if (time_wait()) {
-                                app_next();
-                            }
+                        case HAL_BTN_RIGHT:
+                            if (time_wait()) app_next();
                             break;
-                        case HW_BTN_UP:
-                            if (time_wait()) {
-                                app_up();
-                            }
+                        case HAL_BTN_UP:
+                            if (time_wait()) app_up();
                             break;
-                        case HW_BTN_DOWN:
-                            if (time_wait()) {
-                                app_down();
-                            }
+                        case HAL_BTN_DOWN:
+                            if (time_wait()) app_down();
                             break;
-                        case HW_BTN_START:
-                        case HW_BTN_SELECT: {
+                        case HAL_BTN_START:
+                        case HAL_BTN_SELECT: {
                             bool wasTriggered = startHoldTriggered;
                             startHoldPressed = false;
                             startHoldTriggered = false;
@@ -202,50 +167,48 @@ int main(int argc, char *argv[]) {
                             }
                             break;
                         }
-                        case HW_BTN_A:
-                        case HW_BTN_B:
-                            if (!isMenuPressed && time_wait()) {
-                                app_ok();
-                            }
+                        case HAL_BTN_A:
+                        case HAL_BTN_B:
+                            if (!isMenuPressed && time_wait()) app_ok();
                             break;
-                        case HW_BTN_Y:
-                        case HW_BTN_X:
-                            if (!isMenuPressed && time_wait()) {
-                                app_home();
-                            }
+                        case HAL_BTN_Y:
+                        case HAL_BTN_X:
+                            if (!isMenuPressed && time_wait()) app_home();
+                            break;
+                        default:
                             break;
                     }
 
                     if (isMenuPressed) {
-                        switch (ev.code) {
-                            case HW_BTN_A:
+                        switch (ev.button) {
+                            case HAL_BTN_A:
                                 app_toggleFavorite();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
                                 break;
-                            case HW_BTN_B:
+                            case HAL_BTN_B:
                                 app_jumpNextFavorite();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
                                 break;
-                            case HW_BTN_Y:
+                            case HAL_BTN_Y:
                                 app_jumpNextInProgress();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
                                 break;
-                            case HW_BTN_X:
+                            case HAL_BTN_X:
                                 app_surprise();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
                                 break;
-                            case HW_BTN_L2:
-                            case HW_BTN_VOLUME_DOWN:
+                            case HAL_BTN_L2:
+                            case HAL_BTN_VOLUME_DOWN:
                                 forceRefreshScreen = app_brightness_down();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
                                 break;
-                            case HW_BTN_R2:
-                            case HW_BTN_VOLUME_UP:
+                            case HAL_BTN_R2:
+                            case HAL_BTN_VOLUME_UP:
                                 forceRefreshScreen = app_brightness_up();
                                 applock_stopTimer();
                                 menuPreventDefault = true;
@@ -254,31 +217,23 @@ int main(int argc, char *argv[]) {
                                 break;
                         }
                     } else {
-                        switch (ev.code) {
-                            case HW_BTN_L1:
-                                if (time_wait()) {
-                                    app_prevCategory();
-                                }
+                        switch (ev.button) {
+                            case HAL_BTN_L1:
+                                if (time_wait()) app_prevCategory();
                                 break;
-                            case HW_BTN_R1:
-                                if (time_wait()) {
-                                    app_nextCategory();
-                                }
+                            case HAL_BTN_R1:
+                                if (time_wait()) app_nextCategory();
                                 break;
-                            case HW_BTN_L2:
-                                if (time_wait()) {
-                                    app_prevPage();
-                                }
+                            case HAL_BTN_L2:
+                                if (time_wait()) app_prevPage();
                                 break;
-                            case HW_BTN_R2:
-                                if (time_wait()) {
-                                    app_nextPage();
-                                }
+                            case HAL_BTN_R2:
+                                if (time_wait()) app_nextPage();
                                 break;
-                            case HW_BTN_VOLUME_DOWN:
+                            case HAL_BTN_VOLUME_DOWN:
                                 forceRefreshScreen = app_volume_down();
                                 break;
-                            case HW_BTN_VOLUME_UP:
+                            case HAL_BTN_VOLUME_UP:
                                 forceRefreshScreen = app_volume_up();
                                 break;
                             default:
@@ -298,9 +253,10 @@ int main(int argc, char *argv[]) {
     }
 
 exit_loop:
+    hal_input_quit();
     app_save();
-    display_setScreen(true);
+    hal_display_setScreen(true);
     video_audio_quit();
-    system_shutdown();
+    hal_hw_shutdown();
     return EXIT_SUCCESS;
 }

@@ -1,0 +1,638 @@
+#include "mp3_reader.h"
+#include "audio_dsp.h"
+#include "crypt_helpers.h"
+#include "hal_hw.h"
+#include "hal_paths.h"
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "SDL2/SDL.h"
+#ifdef PLATFORM_MIYOOMINI
+#ifndef MPG123_NO_LARGENAME
+#define MPG123_NO_LARGENAME
+#endif
+#include "mpg123/mpg123.h"
+#else
+#include <mpg123.h>
+#endif
+
+#include "utils/file.h"
+#include "utils/str.h"
+
+#define MP3_AUDIO_SAMPLE_RATE 44100
+#define MP3_AUDIO_CHANNELS 2
+#define MP3_AUDIO_BUFFER_SAMPLES 8192
+#define AUDIO_SMOOTH_FADE_MS 150
+
+#define MP3_CACHE_MAGIC 0x43333350u // "MP3C"
+#define MP3_CACHE_VERSION 1
+#define MP3_CACHE_HEADER_SIZE (sizeof(uint32_t) + sizeof(int) + sizeof(off_t) + sizeof(double) + sizeof(off_t) + sizeof(size_t))
+#define MP3_CACHE_MAX_FILL 200000
+#define AUDIO_DURATION_CACHE_SIZE 128
+
+static const int mpeg1Layer3Bitrates[15] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320};
+static const int mpeg2Layer3Bitrates[15] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
+
+// Persistent reusable mpg123 decoder handle (allocated once in mp3_reader_init).
+static mpg123_handle *mpgPoolHandle = NULL;
+static bool mpgStreamOpen = false;
+static int mpgFd = -1;
+
+static pthread_mutex_t audioMutex = PTHREAD_MUTEX_INITIALIZER;
+static double musicDuration = 0.0;
+static double currentPosition = 0.0;
+static bool isPlaying = false;
+static bool isPaused = false;
+static bool isFinished = true;
+static bool seekRequested = false;
+static double seekTarget = 0.0;
+static AudioDspState audioDsp;
+static bool sdlAudioOpened = false;
+static bool sdlAudioPaused = true;
+
+typedef struct {
+    uint64_t hash;
+    double duration;
+} audioDurationCacheEntry;
+
+static audioDurationCacheEntry audioDurationCache[AUDIO_DURATION_CACHE_SIZE];
+
+static int mp3_frame_bitrate(const uint8_t *data, size_t length) {
+    int bitrateKbps = -1;
+    for (size_t offset = 0; offset + 3 < length && bitrateKbps < 0; ++offset) {
+        uint8_t b0 = data[offset];
+        uint8_t b1 = data[offset + 1];
+        uint8_t b2 = data[offset + 2];
+        if (b0 != 0xFF || (b1 & 0xF0) != 0xF0) {
+            continue;
+        }
+        int version = (b1 >> 3) & 0x03;
+        int layer = (b1 >> 1) & 0x03;
+        int bitRateIndex = (b2 >> 4) & 0x0F;
+        int sampleRateIndex = (b2 >> 2) & 0x03;
+        if (layer != 1 || bitRateIndex == 0 || bitRateIndex == 15 || sampleRateIndex == 3) {
+            continue;
+        }
+        if (version == 3) {
+            bitrateKbps = mpeg1Layer3Bitrates[bitRateIndex];
+        } else if (version == 1 || version == 0) {
+            bitrateKbps = mpeg2Layer3Bitrates[bitRateIndex];
+        }
+    }
+    return bitrateKbps;
+}
+
+static double mp3_duration_estimate(const char *path) {
+    double duration = -1.0;
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat fileStat;
+        if (fstat(fd, &fileStat) == 0) {
+            off_t fileSize = fileStat.st_size;
+            uint8_t buffer[4096];
+            ssize_t bytesRead = read(fd, buffer, sizeof(buffer));
+
+            if (bytesRead >= 4 && fileSize >= bytesRead) {
+                off_t audioStart = 0;
+                if (bytesRead >= 10 && buffer[0] == 'I' && buffer[1] == 'D' && buffer[2] == '3') {
+                    audioStart = 10
+                               + ((off_t) (buffer[6] & 0x7F) << 21)
+                               + ((off_t) (buffer[7] & 0x7F) << 14)
+                               + ((off_t) (buffer[8] & 0x7F) << 7)
+                               + (off_t) (buffer[9] & 0x7F);
+                    if ((buffer[5] & 0x10) != 0) {
+                        audioStart += 10;
+                    }
+                }
+
+                if (audioStart < fileSize) {
+                    off_t audioEnd = fileSize;
+                    if (fileSize >= 128) {
+                        uint8_t tail[128];
+                        if (lseek(fd, -128, SEEK_END) >= 0 &&
+                            read(fd, tail, sizeof(tail)) == 128 &&
+                            tail[0] == 'T' && tail[1] == 'A' && tail[2] == 'G') {
+                            audioEnd -= 128;
+                        }
+                    }
+
+                    uint8_t frameBuffer[4096];
+                    off_t frameRead = 0;
+                    if (audioStart < bytesRead) {
+                        frameRead = bytesRead - audioStart;
+                        memcpy(frameBuffer, buffer + audioStart, (size_t) frameRead);
+                    } else if (lseek(fd, audioStart, SEEK_SET) >= 0) {
+                        ssize_t frameBytes = read(fd, frameBuffer, sizeof(frameBuffer));
+                        if (frameBytes > 0) frameRead = frameBytes;
+                    }
+
+                    off_t middlePosition = audioStart + (audioEnd - audioStart) / 2;
+                    uint8_t middleBuffer[4096];
+                    ssize_t middleRead = 0;
+                    if (lseek(fd, middlePosition, SEEK_SET) >= 0) {
+                        middleRead = read(fd, middleBuffer, sizeof(middleBuffer));
+                    }
+
+                    int firstBitrateKbps = mp3_frame_bitrate(frameBuffer, (size_t) frameRead);
+                    int middleBitrateKbps = (middleRead > 3) ? mp3_frame_bitrate(middleBuffer, (size_t) middleRead) : -1;
+
+                    if (firstBitrateKbps > 0 && middleBitrateKbps == firstBitrateKbps && audioEnd - audioStart >= 4) {
+                        duration = ((double) (audioEnd - audioStart) * 8.0) / ((double) firstBitrateKbps * 1000.0);
+                        if (duration <= 0.0) duration = -1.0;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    return duration;
+}
+
+static void mp3_scanCacheDir(char *out, size_t outSize) {
+    hal_path(out, outSize, ".cache/mp3scan");
+}
+
+static void mp3_scanCachePath(const char *path, const char *suffix, char *out, size_t outSize) {
+    char dir[512];
+    mp3_scanCacheDir(dir, sizeof(dir));
+    char md5[33];
+    md5_string(path, md5);
+    snprintf(out, outSize, "%s/%s%s", dir, md5, suffix);
+}
+
+static double mp3_scanCache_get(const char *path, mpg123_handle *handle) {
+    struct stat fileStat;
+    if (stat(path, &fileStat) != 0 || fileStat.st_size <= 0) return -1.0;
+    off_t fileSize = fileStat.st_size;
+
+    char cachePath[600];
+    mp3_scanCachePath(path, ".cache", cachePath, sizeof(cachePath));
+    if (!exists(cachePath)) return -1.0;
+
+    FILE *fp = fopen(cachePath, "rb");
+    if (fp == NULL) return -1.0;
+
+    uint32_t magic = 0;
+    int version = 0;
+    off_t cachedFileSize = 0;
+    double duration = -1.0;
+    off_t step = 0;
+    size_t fill = 0;
+    bool headerOk = fread(&magic, sizeof(magic), 1, fp) == 1 &&
+                    fread(&version, sizeof(version), 1, fp) == 1 &&
+                    fread(&cachedFileSize, sizeof(cachedFileSize), 1, fp) == 1 &&
+                    fread(&duration, sizeof(duration), 1, fp) == 1 &&
+                    fread(&step, sizeof(step), 1, fp) == 1 &&
+                    fread(&fill, sizeof(fill), 1, fp) == 1;
+    if (!headerOk || magic != MP3_CACHE_MAGIC || version != MP3_CACHE_VERSION ||
+        cachedFileSize != fileSize || duration <= 0.0 || fill == 0 || fill > MP3_CACHE_MAX_FILL) {
+        fclose(fp);
+        return -1.0;
+    }
+
+    off_t *offsets = (off_t *) malloc(fill * sizeof(off_t));
+    if (offsets == NULL) {
+        fclose(fp);
+        return -1.0;
+    }
+    if (fseek(fp, (long) MP3_CACHE_HEADER_SIZE, SEEK_SET) != 0 ||
+        fread(offsets, sizeof(off_t), fill, fp) != fill) {
+        free(offsets);
+        fclose(fp);
+        return -1.0;
+    }
+    fclose(fp);
+
+    if (mpg123_set_index(handle, offsets, step, fill) != MPG123_OK) {
+        free(offsets);
+        return -1.0;
+    }
+    free(offsets);
+    return duration;
+}
+
+static void mp3_scanCache_set(const char *path, mpg123_handle *handle, double duration) {
+    if (duration <= 0.0) return;
+    struct stat fileStat;
+    if (stat(path, &fileStat) != 0 || fileStat.st_size <= 0) return;
+    off_t fileSize = fileStat.st_size;
+
+    off_t *offsets = NULL;
+    off_t step = 0;
+    size_t fill = 0;
+    if (mpg123_index(handle, &offsets, &step, &fill) != MPG123_OK ||
+        offsets == NULL || fill == 0 || fill > MP3_CACHE_MAX_FILL) {
+        return;
+    }
+
+    char dir[512];
+    mp3_scanCacheDir(dir, sizeof(dir));
+    mkdirs(dir);
+
+    char cachePath[600];
+    char tempPath[600];
+    mp3_scanCachePath(path, ".cache", cachePath, sizeof(cachePath));
+    mp3_scanCachePath(path, ".cache.tmp", tempPath, sizeof(tempPath));
+
+    FILE *fp = fopen(tempPath, "wb");
+    if (fp == NULL) return;
+
+    uint32_t magic = MP3_CACHE_MAGIC;
+    int version = MP3_CACHE_VERSION;
+    bool ok = fwrite(&magic, sizeof(magic), 1, fp) == 1 &&
+              fwrite(&version, sizeof(version), 1, fp) == 1 &&
+              fwrite(&fileSize, sizeof(fileSize), 1, fp) == 1 &&
+              fwrite(&duration, sizeof(duration), 1, fp) == 1 &&
+              fwrite(&step, sizeof(step), 1, fp) == 1 &&
+              fwrite(&fill, sizeof(fill), 1, fp) == 1 &&
+              fwrite(offsets, sizeof(off_t), fill, fp) == fill;
+    if (ok) {
+        fflush(fp);
+        fsync(fileno(fp));
+    }
+    if (fclose(fp) != 0 || !ok) {
+        remove(tempPath);
+        return;
+    }
+    if (rename(tempPath, cachePath) != 0) {
+        remove(tempPath);
+    }
+}
+
+static void audio_syncDevicePause(bool shouldPause) {
+    if (!sdlAudioOpened || shouldPause == sdlAudioPaused) {
+        return;
+    }
+    SDL_PauseAudio(shouldPause ? 1 : 0);
+    sdlAudioPaused = shouldPause;
+}
+
+static off_t mp3_frameForTime(mpg123_handle *handle, double seconds) {
+    if (seconds <= 0.0) return 0;
+    double tpf = mpg123_tpf(handle);
+    if (tpf > 0.0) return (off_t) (seconds / tpf);
+    return mpg123_timeframe(handle, seconds);
+}
+
+static void audio_callback(void *userdata, Uint8 *stream, int len) {
+    (void) userdata;
+    pthread_mutex_lock(&audioMutex);
+    if (mpgStreamOpen && mpgPoolHandle != NULL && seekRequested) {
+        seekRequested = false;
+        off_t frame = mp3_frameForTime(mpgPoolHandle, seekTarget);
+        if (mpg123_seek_frame(mpgPoolHandle, frame, SEEK_SET) >= 0) {
+            currentPosition = seekTarget;
+            if (audioDsp.fadeAction != AUDIO_DSP_FADE_SLEEP) {
+                audioDsp.gainCurrent = 0.0f;
+                audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+            }
+        }
+    }
+    if (!mpgStreamOpen || mpgPoolHandle == NULL || isPaused || isFinished) {
+        memset(stream, 0, (size_t) len);
+        pthread_mutex_unlock(&audioMutex);
+        return;
+    }
+
+    size_t done = 0;
+    int result = mpg123_decode(mpgPoolHandle, NULL, 0, stream, (size_t) len, &done);
+    if (result == MPG123_OK || result == MPG123_NEW_FORMAT) {
+        if (done > 0) {
+            AudioDspResult dspRes = audio_dsp_processPcm(&audioDsp, stream, done, len, MP3_AUDIO_CHANNELS);
+            if (dspRes.requestPause) {
+                isPaused = true;
+            }
+            if (done < (size_t) len) {
+                memset(stream + done, 0, (size_t) len - done);
+            }
+            currentPosition += (double) done / (2.0 * (double) MP3_AUDIO_CHANNELS * (double) MP3_AUDIO_SAMPLE_RATE);
+        } else {
+            memset(stream, 0, (size_t) len);
+        }
+    } else {
+        isFinished = true;
+        isPlaying = false;
+        if (audioDsp.fadeAction == AUDIO_DSP_FADE_SLEEP) {
+            audioDsp.sleepFadeCompleted = true;
+            audioDsp.fadeAction = AUDIO_DSP_FADE_NONE;
+        }
+        memset(stream, 0, (size_t) len);
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+static void audio_closeLocked(void) {
+    if (mpgStreamOpen && mpgPoolHandle != NULL) {
+        mpg123_close(mpgPoolHandle);
+        mpgStreamOpen = false;
+    }
+    if (mpgFd >= 0) {
+        close(mpgFd);
+        mpgFd = -1;
+    }
+    isPlaying = false;
+    isPaused = false;
+    isFinished = true;
+    seekRequested = false;
+    seekTarget = 0.0;
+    currentPosition = 0.0;
+    audio_dsp_resetGain(&audioDsp);
+}
+
+static double audio_duration_cache_get(const char *path) {
+    uint64_t hash = string_hash(path);
+    for (int i = 0; i < AUDIO_DURATION_CACHE_SIZE; ++i) {
+        if (audioDurationCache[i].hash == hash) {
+            audioDurationCacheEntry entry = audioDurationCache[i];
+            if (i > 0) {
+                memmove(&audioDurationCache[1], &audioDurationCache[0], (size_t) i * sizeof(audioDurationCache[0]));
+                audioDurationCache[0] = entry;
+            }
+            return entry.duration;
+        }
+    }
+    return -1.0;
+}
+
+static void audio_duration_cache_set(const char *path, double duration) {
+    if (duration <= 0.0) return;
+    uint64_t hash = string_hash(path);
+    memmove(&audioDurationCache[1], &audioDurationCache[0], (AUDIO_DURATION_CACHE_SIZE - 1) * sizeof(audioDurationCache[0]));
+    audioDurationCache[0].hash = hash;
+    audioDurationCache[0].duration = duration;
+}
+
+bool audio_isFinished(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool finished = isFinished;
+    pthread_mutex_unlock(&audioMutex);
+    return finished;
+}
+
+bool audio_isPlaying(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool playing = isPlaying && !isFinished;
+    pthread_mutex_unlock(&audioMutex);
+    return playing;
+}
+
+bool audio_isPaused(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool paused = isPaused || audioDsp.fadeAction == AUDIO_DSP_FADE_PAUSE;
+    pthread_mutex_unlock(&audioMutex);
+    return paused;
+}
+
+void audio_pause(void) {
+    pthread_mutex_lock(&audioMutex);
+    if (isPlaying && !isFinished && !isPaused) {
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_PAUSE);
+        if (r.requestPause) isPaused = true;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_pauseImmediate(void) {
+    pthread_mutex_lock(&audioMutex);
+    if (isPlaying && !isFinished) {
+        isPaused = true;
+        audioDsp.gainCurrent = 0.0f;
+        audioDsp.gainTarget = 0.0f;
+        audioDsp.gainStep = 0.0f;
+        audioDsp.fadeAction = AUDIO_DSP_FADE_NONE;
+    }
+    pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(true);
+}
+
+void audio_resume(void) {
+    pthread_mutex_lock(&audioMutex);
+    isPaused = false;
+    audioDsp.sleepFadeCompleted = false;
+    audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+    bool canPlay = (mpgStreamOpen && !isFinished);
+    pthread_mutex_unlock(&audioMutex);
+    if (canPlay) {
+        audio_syncDevicePause(false);
+    }
+}
+
+void audio_startSleepFade(int fadeSeconds) {
+    pthread_mutex_lock(&audioMutex);
+    if (!isPlaying || isFinished || isPaused || fadeSeconds <= 0) {
+        isPaused = true;
+        audioDsp.gainCurrent = 0.0f;
+        audioDsp.gainTarget = 0.0f;
+        audioDsp.gainStep = 0.0f;
+        audioDsp.fadeAction = AUDIO_DSP_FADE_NONE;
+        audioDsp.sleepFadeCompleted = true;
+    } else if (audioDsp.fadeAction != AUDIO_DSP_FADE_SLEEP) {
+        audioDsp.sleepFadeCompleted = false;
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, fadeSeconds * 1000, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_SLEEP);
+        if (r.requestPause) isPaused = true;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+bool audio_isSleepFadeActive(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool active = (audioDsp.fadeAction == AUDIO_DSP_FADE_SLEEP);
+    pthread_mutex_unlock(&audioMutex);
+    return active;
+}
+
+bool audio_isSleepFadeCompleted(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool completed = audioDsp.sleepFadeCompleted;
+    pthread_mutex_unlock(&audioMutex);
+    return completed;
+}
+
+void audio_cancelSleepFade(void) {
+    pthread_mutex_lock(&audioMutex);
+    if (audioDsp.fadeAction == AUDIO_DSP_FADE_SLEEP) {
+        audioDsp.sleepFadeCompleted = false;
+        audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_setLoudnessBoost(bool enabled) {
+    pthread_mutex_lock(&audioMutex);
+    audioDsp.loudnessBoostEnabled = enabled;
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_syncPowerState(void) {
+    pthread_mutex_lock(&audioMutex);
+    bool shouldPause = (!mpgStreamOpen) || isFinished || (isPaused && audioDsp.fadeAction == AUDIO_DSP_FADE_NONE);
+    pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(shouldPause);
+}
+
+void audio_free_music(void) {
+    pthread_mutex_lock(&audioMutex);
+    audio_closeLocked();
+    musicDuration = 0.0;
+    pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(true);
+}
+
+double audio_getDuration(void) { return musicDuration; }
+
+double audio_getPosition(void) {
+    pthread_mutex_lock(&audioMutex);
+    double position = currentPosition;
+    pthread_mutex_unlock(&audioMutex);
+    return position;
+}
+
+void audio_setPosition(double position) {
+    pthread_mutex_lock(&audioMutex);
+    if (mpgStreamOpen && !isFinished) {
+        if (position < 0.0) position = 0.0;
+        if (musicDuration > 0.0 && position > musicDuration) position = musicDuration;
+        seekTarget = position;
+        seekRequested = true;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_play_path(const char *soundPath, double position, bool askDuration) {
+    pthread_mutex_lock(&audioMutex);
+    audio_closeLocked();
+    musicDuration = 0.0;
+    if (position < 0.0) position = 0.0;
+
+    bool started = false;
+    int fd = open(soundPath, O_RDONLY);
+    if (fd >= 0) {
+        if (mpgPoolHandle == NULL) {
+            int error = 0;
+            mpgPoolHandle = mpg123_new(NULL, &error);
+            if (mpgPoolHandle != NULL) {
+                mpg123_format_none(mpgPoolHandle);
+                mpg123_format(mpgPoolHandle, MP3_AUDIO_SAMPLE_RATE, MP3_AUDIO_CHANNELS, MPG123_ENC_SIGNED_16);
+            }
+        }
+        if (mpgPoolHandle != NULL) {
+            if (mpg123_open_fd(mpgPoolHandle, fd) == MPG123_OK) {
+                mpgStreamOpen = true;
+                mpgFd = fd;
+                musicDuration = -1.0;
+                if (askDuration) {
+                    double cachedDuration = audio_duration_cache_get(soundPath);
+                    if (cachedDuration >= 0.0) {
+                        musicDuration = cachedDuration;
+                    } else {
+                        musicDuration = mp3_duration_estimate(soundPath);
+                        if (musicDuration < 0.0) {
+                            double scanCacheDuration = mp3_scanCache_get(soundPath, mpgPoolHandle);
+                            if (scanCacheDuration >= 0.0) {
+                                musicDuration = scanCacheDuration;
+                            } else if (mpg123_scan(mpgPoolHandle) == MPG123_OK) {
+                                off_t length = mpg123_length(mpgPoolHandle);
+                                if (length > 0) {
+                                    double sourceRate = (double) MP3_AUDIO_SAMPLE_RATE;
+                                    struct mpg123_frameinfo frameInfo;
+                                    if (mpg123_info(mpgPoolHandle, &frameInfo) == MPG123_OK && frameInfo.rate > 0) {
+                                        sourceRate = (double) frameInfo.rate;
+                                    }
+                                    musicDuration = (double) length / sourceRate;
+                                }
+                                mp3_scanCache_set(soundPath, mpgPoolHandle, musicDuration);
+                            }
+                        }
+                        audio_duration_cache_set(soundPath, musicDuration);
+                    }
+                }
+                if (musicDuration > 0.0 && position > musicDuration) position = musicDuration;
+                if (position > 0.0) {
+                    unsigned char frameBuffer[8192];
+                    size_t frameDone = 0;
+                    mpg123_decode(mpgPoolHandle, NULL, 0, frameBuffer, sizeof(frameBuffer), &frameDone);
+                    off_t frame = mp3_frameForTime(mpgPoolHandle, position);
+                    if (mpg123_seek_frame(mpgPoolHandle, frame, SEEK_SET) >= 0) {
+                        currentPosition = position;
+                    }
+                }
+                isPlaying = true;
+                isPaused = false;
+                isFinished = false;
+                seekRequested = false;
+                audioDsp.gainCurrent = 0.0f;
+                audioDsp.sleepFadeCompleted = false;
+                audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+                started = true;
+            } else {
+                hal_writeLog("mp3_reader", "mpg123_open_fd failed");
+                close(fd);
+            }
+        } else {
+            hal_writeLog("mp3_reader", "mpg123_new failed");
+            close(fd);
+        }
+    } else {
+        hal_writeLog("mp3_reader", "open failed");
+    }
+    pthread_mutex_unlock(&audioMutex);
+    audio_syncDevicePause(!started);
+}
+
+void audio_play(const char *dir, const char *name, double position, bool askDuration) {
+    char soundPath[640];
+    snprintf(soundPath, sizeof(soundPath), "%s%s", dir, name);
+    audio_play_path(soundPath, position, askDuration);
+}
+
+void mp3_reader_init(void) {
+    audio_dsp_init(&audioDsp);
+    if (mpg123_init() != MPG123_OK) {
+        hal_writeLog("mp3_reader", "mpg123_init failed");
+    } else {
+        int err = 0;
+        mpgPoolHandle = mpg123_new(NULL, &err);
+        if (mpgPoolHandle != NULL) {
+            mpg123_format_none(mpgPoolHandle);
+            mpg123_format(mpgPoolHandle, MP3_AUDIO_SAMPLE_RATE, MP3_AUDIO_CHANNELS, MPG123_ENC_SIGNED_16);
+        }
+    }
+    SDL_AudioSpec want = {0};
+    want.freq = MP3_AUDIO_SAMPLE_RATE;
+    want.format = AUDIO_S16SYS;
+    want.channels = MP3_AUDIO_CHANNELS;
+    want.samples = MP3_AUDIO_BUFFER_SAMPLES;
+    want.callback = audio_callback;
+    want.userdata = NULL;
+    if (SDL_OpenAudio(&want, NULL) < 0) {
+        hal_writeLog("mp3_reader", "SDL_OpenAudio failed");
+    } else {
+        sdlAudioOpened = true;
+        sdlAudioPaused = true;
+        SDL_PauseAudio(1);
+    }
+}
+
+void mp3_reader_quit(void) {
+    audio_syncDevicePause(true);
+    pthread_mutex_lock(&audioMutex);
+    audio_closeLocked();
+    if (mpgPoolHandle != NULL) {
+        mpg123_delete(mpgPoolHandle);
+        mpgPoolHandle = NULL;
+    }
+    pthread_mutex_unlock(&audioMutex);
+    if (sdlAudioOpened) {
+        SDL_CloseAudio();
+        sdlAudioOpened = false;
+    }
+    mpg123_exit();
+}

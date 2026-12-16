@@ -1,360 +1,39 @@
-#ifndef STORYTELLER_APP_SELECTOR__
-#define STORYTELLER_APP_SELECTOR__
+#ifndef STORYTELLER_APP_SELECTOR_H__
+#define STORYTELLER_APP_SELECTOR_H__
 
-#include "system/display.h"
-#include <stdio.h>
+#include <stdbool.h>
 
-#define APP_COUNT 3
 #define APP_STORIES 0
-#define APP_MUSIC 1
-#define APP_NIGHTMODE 2
+#define APP_NIGHTMODE 1
+#define APP_MUSIC 2
 
-#define SYSTEM_RESOURCES "/mnt/SDCARD/.tmp_update/res/"
-#define APP_SAVEFILE "/mnt/SDCARD/Saves/.storytellerState"
+void app_init(void);
+void app_update(void);
+void app_save(void);
+void app_forceRefreshScreen(void);
 
-#include "./sdl_helper.h"
-#include "./music_player.h"
-#include "./stories_reader.h"
+void app_previous(void);
+void app_next(void);
+void app_up(void);
+void app_down(void);
+void app_ok(void);
+void app_pause(void);
+void app_menu(void);
+void app_home(void);
 
-static char appImages[3][32] = {"selectStories.png", "selectMusic.png", "selectNightMode.png"};
+void app_prevCategory(void);
+void app_nextCategory(void);
+void app_prevPage(void);
+void app_nextPage(void);
 
-static int appIndex = 0;
-static bool appOpened = false;
+bool app_canClearCurrentSave(void);
+void app_clearCurrentSave(void);
+void app_onUserActivity(void);
+void app_pauseIfPlaying(void);
 
-int app_validAppIndex(int currentAppIndex, int direction) {
-    int newAppIndex = currentAppIndex + direction;
-    if (newAppIndex >= APP_COUNT) {
-        return app_validAppIndex(-1 * direction, direction);
-    }
-    if (newAppIndex < 0) {
-        return app_validAppIndex(APP_COUNT - 1 - direction, direction);
-    }
-    if(newAppIndex == APP_NIGHTMODE && parameters_getStoryDisableNightMode()) {
-        return app_validAppIndex(newAppIndex, direction);
-    }
-    return newAppIndex;
-}
+void app_surprise(void);
+void app_toggleFavorite(void);
+void app_jumpNextFavorite(void);
+void app_jumpNextInProgress(void);
 
-void app_refreshScreen(void) {
-    video_displayImage(SYSTEM_RESOURCES, appImages[appIndex]);
-    display_setScreen(true);
-    autosleep_unlock(parameters_getScreenOnInactivityTime(), parameters_getScreenOffInactivityTime());
-}
-
-void app_update(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_update();
-                break;
-            case APP_MUSIC:
-                musicplayer_update();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_forceRefreshScreen(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_forceRefreshScreen();
-                break;
-            case APP_MUSIC:
-                musicplayer_forceRefreshScreen();
-                break;
-            default:
-                break;
-        }
-    } else {
-        app_refreshScreen();
-    }
-}
-
-void app_menu(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_menu();
-                break;
-            case APP_MUSIC:
-                musicplayer_menu();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_previous(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_previous();
-                break;
-            case APP_MUSIC:
-                musicplayer_previous();
-                break;
-            default:
-                break;
-        }
-    } else {
-        appIndex = app_validAppIndex(appIndex, -1);
-        app_refreshScreen();
-    }
-}
-
-void app_next(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_next();
-                break;
-            case APP_MUSIC:
-                musicplayer_next();
-                break;
-            default:
-                break;
-        }
-    } else {
-        appIndex = app_validAppIndex(appIndex, 1);
-        app_refreshScreen();
-    }
-}
-
-void app_up(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_up();
-                break;
-            case APP_MUSIC:
-                musicplayer_up();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_down(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_down();
-                break;
-            case APP_MUSIC:
-                musicplayer_down();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_pause(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_pause();
-                break;
-            case APP_MUSIC:
-                musicplayer_pause();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_ok(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_ok();
-                break;
-            case APP_MUSIC:
-                musicplayer_ok();
-                break;
-            default:
-                break;
-        }
-    } else {
-        appOpened = true;
-        switch (appIndex) {
-            case APP_STORIES:
-                stories_init();
-                break;
-            case APP_MUSIC:
-                musicplayer_init();
-                break;
-            case APP_NIGHTMODE:
-                stories_initNightMode();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_home(void) {
-    if (appOpened) {
-        bool appHome = true;
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                appHome = stories_home();
-                break;
-            case APP_MUSIC:
-                appHome = musicplayer_home();
-                break;
-            default:
-                break;
-        }
-        if (appHome) {
-            appOpened = false;
-            app_refreshScreen();
-        }
-    }
-}
-
-void app_save(void) {
-    if (appOpened) {
-        switch (appIndex) {
-            case APP_STORIES:
-            case APP_NIGHTMODE:
-                stories_save();
-                break;
-            case APP_MUSIC:
-                musicplayer_save();
-                break;
-            default:
-                break;
-        }
-    }
-}
-
-void app_prevCategory(void) {
-    if (!appOpened) {
-        return;
-    }
-    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
-        stories_jumpCategory(-1);
-    } else if (appIndex == APP_MUSIC) {
-        musicplayer_jumpAlbum(-1);
-    }
-}
-
-void app_nextCategory(void) {
-    if (!appOpened) {
-        return;
-    }
-    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
-        stories_jumpCategory(1);
-    } else if (appIndex == APP_MUSIC) {
-        musicplayer_jumpAlbum(1);
-    }
-}
-
-void app_prevPage(void) {
-    if (!appOpened) {
-        return;
-    }
-    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
-        stories_jumpPage(-1);
-    } else if (appIndex == APP_MUSIC) {
-        musicplayer_jumpPage(-1);
-    }
-}
-
-void app_nextPage(void) {
-    if (!appOpened) {
-        return;
-    }
-    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
-        stories_jumpPage(1);
-    } else if (appIndex == APP_MUSIC) {
-        musicplayer_jumpPage(1);
-    }
-}
-
-bool app_canClearCurrentSave(void) {
-    return appOpened && appIndex == APP_STORIES && stories_canClearCurrentSave();
-}
-
-void app_clearCurrentSave(void) {
-    if (app_canClearCurrentSave()) {
-        stories_clearCurrentSave();
-    }
-}
-
-void app_onUserActivity(void) {
-    if (!appOpened || !audio_isSleepFadeActive()) {
-        return;
-    }
-    audio_cancelSleepFade();
-    if (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE) {
-        stories_sleepTimer_arm();
-    } else if (appIndex == APP_MUSIC) {
-        musicplayer_sleepTimer_arm();
-    }
-}
-
-void app_pauseIfPlaying(void) {
-    if (appOpened && audio_isPlaying() && !audio_isPaused()) {
-        app_pause();
-    }
-}
-
-void app_surprise(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
-        stories_pickRandom();
-    }
-}
-
-void app_toggleFavorite(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
-        stories_toggleFavorite();
-    }
-}
-
-void app_jumpNextFavorite(void) {
-    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
-        stories_jumpNextFavorite();
-    }
-}
-
-void app_jumpNextInProgress(void) {
-    if (appOpened && appIndex == APP_STORIES) {
-        stories_jumpNextInProgress();
-    }
-}
-
-void app_init(void) {
-    cJSON *savedState = json_load(APP_SAVEFILE);
-    bool hasSaved = json_getInt(savedState, "app", &appIndex);
-    if (savedState != NULL) {
-        cJSON_Delete(savedState);
-    }
-    if (hasSaved) {
-        app_ok();
-    } else if (parameters_getAutoOpenStories()) {
-        appIndex = APP_STORIES;
-        app_ok();
-    } else {
-        app_refreshScreen();
-    }
-}
-
-#endif // STORYTELLER_APP_SELECTOR__
+#endif // STORYTELLER_APP_SELECTOR_H__

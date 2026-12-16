@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static uint64_t string_hash(const char *path) {
+static inline uint64_t string_hash(const char *path) {
     uint64_t h = 0xcbf29ce484222325ULL;
     while (*path != '\0') {
         h ^= (uint8_t) *path;
@@ -141,7 +141,7 @@ static void md5_final(Md5Context *ctx, uint8_t digest[16]) {
     }
 }
 
-static void md5_string(const char *str, char *out) {
+static inline void md5_string(const char *str, char *out) {
     Md5Context ctx;
     md5_init(&ctx);
     md5_update(&ctx, str, strlen(str));

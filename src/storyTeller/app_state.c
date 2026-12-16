@@ -1,0 +1,226 @@
+#include "app_state.h"
+#include "app_parameters.h"
+#include "battery_guard.h"
+#include "hal_hw.h"
+#include "time_util.h"
+
+// --- Autosleep ---
+
+static int autosleep_screenOnTime = 60;
+static int autosleep_screenOffTime = 120;
+static long int autosleep_time = 0;
+static bool autosleep_locked = false;
+static bool autosleep_forced = false;
+
+void autosleep_keepAwake(void) {
+    autosleep_time = get_time();
+}
+
+void autosleep_init(int screenOnTime, int screenOffTime) {
+    autosleep_screenOnTime = screenOnTime;
+    autosleep_screenOffTime = screenOffTime;
+    autosleep_forced = false;
+    autosleep_keepAwake();
+}
+
+void autosleep_lock(void) {
+    autosleep_locked = true;
+}
+
+void autosleep_unlock(int screenOnTime, int screenOffTime) {
+    autosleep_screenOnTime = screenOnTime;
+    autosleep_screenOffTime = screenOffTime;
+    autosleep_locked = false;
+    autosleep_keepAwake();
+}
+
+void autosleep_forceSleep(void) {
+    autosleep_locked = false;
+    autosleep_forced = true;
+}
+
+bool autosleep_isSleepingTime(void) {
+    if (autosleep_forced) {
+        return true;
+    }
+    if (autosleep_locked) {
+        return false;
+    }
+    int limit = hal_display_isEnabled() ? autosleep_screenOnTime : autosleep_screenOffTime;
+    return (get_time() - autosleep_time) > limit;
+}
+
+// --- Battery ---
+
+static int app_battery_percentage = 0;
+static long int app_battery_percentageTime = 0;
+static BatteryGuard app_battery_guard = {0, 0, 0};
+
+int app_battery_getPercentage(void) {
+    long int now = get_time();
+    if (app_battery_percentageTime < now) {
+        app_battery_percentageTime = now + 10;
+        app_battery_percentage = hal_battery_getPercentage();
+    }
+    return app_battery_percentage;
+}
+
+bool app_battery_isCritical(int threshold) {
+    return battery_guard_step(
+        &app_battery_guard,
+        get_time(),
+        hal_battery_sensorReady(),
+        app_battery_getPercentage(),
+        threshold
+    );
+}
+
+// --- Brightness ---
+
+static long int app_brightness_showedTime = 0;
+static bool app_brightness_showed = false;
+
+bool app_brightness_isShowed(void) { return app_brightness_showed; }
+
+bool app_brightness_show(void) {
+    app_brightness_showedTime = get_time() + 2;
+    app_brightness_showed = true;
+    return true;
+}
+
+int app_brightness_getCurrent(void) { return hal_settings_getBrightness(); }
+
+bool app_brightness_up(void) {
+    hal_settings_setBrightness(parameters_getScreenBrightnessValidation(app_brightness_getCurrent() + 1), true, false);
+    return app_brightness_show();
+}
+
+bool app_brightness_down(void) {
+    hal_settings_setBrightness(app_brightness_getCurrent() - 1, true, false);
+    return app_brightness_show();
+}
+
+bool app_brightness_checkDisplay(void) {
+    if (app_brightness_showed && app_brightness_showedTime <= get_time()) {
+        app_brightness_showed = false;
+        return true;
+    }
+    return false;
+}
+
+// --- Volume ---
+
+static long int app_volume_showedTime = 0;
+static bool app_volume_showed = false;
+
+bool app_volume_isShowed(void) { return app_volume_showed; }
+
+bool app_volume_show(void) {
+    app_volume_showedTime = get_time() + 2;
+    app_volume_showed = true;
+    return true;
+}
+
+int app_volume_getCurrent(void) { return hal_settings_getVolume(); }
+
+bool app_volume_up(void) {
+    hal_settings_setVolume(parameters_getAudioVolumeValidation(app_volume_getCurrent() + 1), true);
+    return app_volume_show();
+}
+
+bool app_volume_down(void) {
+    hal_settings_setVolume(app_volume_getCurrent() - 1, true);
+    return app_volume_show();
+}
+
+bool app_volume_checkDisplay(void) {
+    if (app_volume_showed && app_volume_showedTime <= get_time()) {
+        app_volume_showed = false;
+        return true;
+    }
+    return false;
+}
+
+bool app_volume_enforceCap(void) {
+    int cap = parameters_getAudioVolumeMax();
+    if (app_volume_getCurrent() > cap) {
+        hal_settings_setVolume(cap, true);
+        return true;
+    }
+    return false;
+}
+
+// --- Child Lock ---
+
+static bool app_lock_IsLocked = false;
+static bool app_lock_IsRecentlyUnlocked = false;
+static bool app_lock_autoEngaged = false;
+static long app_lock_Timer = 0;
+static long app_lock_ChangedTimer = 0;
+
+bool applock_isLocked(void) { return app_lock_IsLocked; }
+bool applock_isRecentlyUnlocked(void) { return app_lock_IsRecentlyUnlocked; }
+bool applock_isLockRecentlyChanged(void) { return app_lock_ChangedTimer != 0; }
+bool applock_isUnlocking(void) { return app_lock_IsLocked && app_lock_Timer != 0; }
+
+bool applock_startTimer(void) {
+    app_lock_Timer = get_time();
+    return app_lock_IsLocked;
+}
+
+bool applock_stopTimer(void) {
+    app_lock_Timer = 0;
+    return app_lock_IsLocked;
+}
+
+bool applock_lock(void) {
+    applock_stopTimer();
+    app_lock_IsLocked = true;
+    app_lock_autoEngaged = false;
+    app_lock_ChangedTimer = get_time();
+    hal_haptics_confirm();
+    return true;
+}
+
+bool applock_unlock(void) {
+    app_lock_IsLocked = false;
+    app_lock_autoEngaged = false;
+    applock_stopTimer();
+    app_lock_IsRecentlyUnlocked = true;
+    app_lock_ChangedTimer = get_time();
+    hal_haptics_confirm();
+    return true;
+}
+
+void applock_autoLockSilent(void) {
+    if (!app_lock_IsLocked) {
+        app_lock_IsLocked = true;
+        app_lock_autoEngaged = true;
+        app_lock_Timer = 0;
+        app_lock_ChangedTimer = 0;
+        app_lock_IsRecentlyUnlocked = false;
+    }
+}
+
+void applock_autoUnlockIfAuto(void) {
+    if (app_lock_IsLocked && app_lock_autoEngaged) {
+        app_lock_IsLocked = false;
+        app_lock_autoEngaged = false;
+        app_lock_Timer = 0;
+        app_lock_ChangedTimer = 0;
+        app_lock_IsRecentlyUnlocked = false;
+    }
+}
+
+bool applock_checkLock(void) {
+    long now = get_time();
+    if (app_lock_Timer != 0 && (now - app_lock_Timer) > 2) {
+        return app_lock_IsLocked ? applock_unlock() : applock_lock();
+    }
+    if (app_lock_ChangedTimer != 0 && (now - app_lock_ChangedTimer) > 2) {
+        app_lock_ChangedTimer = 0;
+        app_lock_IsRecentlyUnlocked = false;
+        return true;
+    }
+    return false;
+}

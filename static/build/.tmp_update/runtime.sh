@@ -54,8 +54,8 @@ main() {
     fi
 
     cd $sysdir
-    # bootScreen "Boot" 2>&1 | tee -a "$sysdir/logs/BootScreen.log"
-    bootScreen "Boot"
+    # Single-process fast boot: storyTeller renders bootScreen.png as frame 0
+    # while scanning Stories/ in parallel (bootScreen binary still handles End/lowBat).
 
     # Init
     rm /tmp/.offOrder 2> /dev/null

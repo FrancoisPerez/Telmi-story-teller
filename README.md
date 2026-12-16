@@ -31,7 +31,13 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 - **Screen-off deep powersave:** Automatically switches CPU governor to `powersave`, offlines `cpu1` (when supported), and disables backlight `pwm0/enable` while the display is off—restoring full speed on wake.
 - **Idle SDL audio pause & 8192-sample buffer:** Pauses the SDL audio device whenever idle/finished/paused (outside mutexes, deadlock-free) and halves playback DMA wakeups (`4096` → `8192`).
 - **No Wi-Fi or `batmon` drain:** Hard-disables `wpa_supplicant`/`wlan0`/`8188fu`/`8821cs` at boot, switches `batmon` to direct AXP I2C reads (eliminating 3,600 `popen` forks/hr) and 5s sleep intervals.
-- **Faster UI & boot:** 64-slot surface LRU cache (up from 32), pure-integer area-averaging tile downscaling (replacing float `rotozoomSurface`), trimmed pre-boot delays.
+- **Faster UI & boot:**
+  - **Single-process fast boot:** `storyTeller` renders `bootScreen.png` + version as Frame 0 while pre-scanning `Stories/` and `Saves/` on a background `pthread`, eliminating the redundant standalone `bootScreen "Boot"` SDL/EGL cycle (~1.5–2.5s faster cold boot).
+  - **Persistent disk thumbnail cache (`.cache/thumbs/`):** Stores pre-downscaled `171×128` RGB565 (~43 KB) / ARGB8888 raw thumbnails invalidated by source `size+mtime`, making repeat cold-boot page turns instantaneous (~20–30 ms, zero PNG decoding).
+  - **Same-page tile & Music backdrop caching:** Moving within a 9-tile page only repaints the active tile border + footer; Music Player 1s ticks only repaint the progress bar + clock instead of re-rasterizing 10 TTF strings.
+  - **180ms debounced `title.mp3` preview + persistent `mpg123_handle`:** Instant D-pad scrolling across 150+ stories without blocking on audio opens.
+  - **O(log N) indexed `nodes.json` lookup:** Replaces linear linked-list scans on stage/action transitions for large multi-episode packs.
+  - **64-slot surface LRU cache** + pure-integer area-averaging downscaling.
 
 ### Audio & Playback Polish
 - **Smooth 150ms PCM fades** on play, pause, resume, and seek (no speaker clicks/pops) + instant shutdown pause.
@@ -113,10 +119,19 @@ Extract `TelmiOS_v1.10.4+unleashed-update.zip` to the root of your FAT32 SD card
 ### Fresh SD card install
 Extract `TelmiOS_v1.10.4+unleashed.zip` to the root of a FAT32-formatted SD card, then sync stories and music with [Telmi Sync](https://telmi.fr/#download).
 
-### Building from source
+### Building, Testing & Desktop Simulator
 ```bash
+# Cross-compile Miyoo Mini ARM binaries & release zips
 docker run --rm --platform linux/amd64 -v "$(pwd):/root/workspace" aemiii91/miyoomini-toolchain:latest bash -lc 'cd /root/workspace && make release'
+
+# Run headless C unit tests directly against the modular .c sources (8 suites, -Wall -Wextra -Werror)
+make test-unit
+
+# Build & launch the Linux desktop SDL2 simulator (requires libsdl2*-dev + libmpg123-dev)
+make sim
+TELMI_SDCARD=/path/to/telmi-sdcard ./build_test/sim/storyTeller_sim
 ```
+**Simulator keyboard controls:** Arrows (D-pad), `Enter`/`Z` (A), `B` (B), `X` (X), `Esc`/`Backspace`/`Y` (Y), `Space` (Start/Pause), `Tab` (Select), `M` (Menu), `Q`/`W` (L1/R1), `[`/`]` (L2/R2), `-`/`+` (Volume), `P` (Power).
 
 ---
 
