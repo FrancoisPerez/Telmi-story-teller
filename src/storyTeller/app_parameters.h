@@ -43,6 +43,8 @@ int parameters_getStoryResumeRewindSeconds(void);
 int parameters_getLowBatteryShutdownPercent(void);
 bool parameters_getHapticFeedback(void);
 bool parameters_getAudioLoudnessBoost(void);
+bool parameters_getAudioAutoLevel(void);
+bool parameters_getNightModeWarmAudio(void);
 bool parameters_getNightModeRememberPlaylist(void);
 bool parameters_getUiAnimations(void);
 

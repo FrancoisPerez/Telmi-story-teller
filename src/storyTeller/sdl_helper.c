@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #include "SDL2/SDL_image.h"
 #ifdef PLATFORM_MIYOOMINI
@@ -53,6 +56,12 @@ static uint32_t pendingTransDurationMs = 0;
 static UiRect pendingTransHeroRect = {0, 0, 0, 0};
 static uint32_t lastAnimPresentMs = 0;
 static bool holdRingDirty = false;
+static bool videoRemainingInitialized = false;
+
+// Dirty-rect SDL_UpdateTexture tracking (~10x faster HUD / EQ / Aura updates!)
+static bool textureFullUploadNeeded = true;
+static SDL_Rect prevOverlayDirty = {0, 0, 0, 0};
+static int lastDrawnBatteryPct = -999;
 
 // Focus resting/lifted card state
 static UiRect focusCardTargetRect = {0, 0, 0, 0};
@@ -106,6 +115,10 @@ static const char *video_thumbCacheDir(void) {
         hal_path(thumbCacheDir, sizeof(thumbCacheDir), ".cache/thumbs");
     }
     return thumbCacheDir;
+}
+
+const char *video_getThumbCacheDir(void) {
+    return video_thumbCacheDir();
 }
 
 static uint64_t video_surfaceCacheHash(const char *path, int width) {
@@ -320,7 +333,27 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
     const Uint32 sr = (Uint32) r * a256;
     const Uint32 sg = (Uint32) g * a256;
     const Uint32 sb = (Uint32) b * a256;
-    for (int x = x0; x < x1; ++x) {
+    int x = x0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if ((rShift & 7u) == 0 && (gShift & 7u) == 0 && (bShift & 7u) == 0 &&
+        rShift < 32u && gShift < 32u && bShift < 32u && (x1 - x) >= 8) {
+        const int rIdx = (int) (rShift >> 3);
+        const int gIdx = (int) (gShift >> 3);
+        const int bIdx = (int) (bShift >> 3);
+        const uint16x8_t vSr = vdupq_n_u16((uint16_t) sr);
+        const uint16x8_t vSg = vdupq_n_u16((uint16_t) sg);
+        const uint16x8_t vSb = vdupq_n_u16((uint16_t) sb);
+        const uint8x8_t vInv = vdup_n_u8((uint8_t) inv);
+        for (; x + 8 <= x1; x += 8) {
+            uint8x8x4_t dstPx = vld4_u8((const uint8_t *) (row + x));
+            dstPx.val[rIdx] = vshrn_n_u16(vmlal_u8(vSr, dstPx.val[rIdx], vInv), 8);
+            dstPx.val[gIdx] = vshrn_n_u16(vmlal_u8(vSg, dstPx.val[gIdx], vInv), 8);
+            dstPx.val[bIdx] = vshrn_n_u16(vmlal_u8(vSb, dstPx.val[bIdx], vInv), 8);
+            vst4_u8((uint8_t *) (row + x), dstPx);
+        }
+    }
+#endif
+    for (; x < x1; ++x) {
         Uint32 px = row[x];
         Uint32 dr = (px >> rShift) & 0xFFu;
         Uint32 dg = (px >> gShift) & 0xFFu;
@@ -537,13 +570,21 @@ void video_drawPillBar(int x, int y, int width, int height, Uint8 r, Uint8 g, Ui
     video_drawRoundedRectAlpha(appSurface, x, y, width, height, rad, r, g, b, 255);
 }
 
+static void video_getAuraRgb(Uint8 *r, Uint8 *g, Uint8 *b) {
+    *r = video_clampAlpha(animState.ambient.auraR.value);
+    *g = video_clampAlpha(animState.ambient.auraG.value);
+    *b = video_clampAlpha(animState.ambient.auraB.value);
+}
+
 static void video_drawFocusBorderTo(SDL_Surface *dst, int x, int y, int width, int height, float glowIntensity) {
     if (dst == NULL || width <= 0 || height <= 0) return;
-    // Soft warm breathing outer halo when ambient glow is active
+    // Dynamic cover-sampled breathing outer aura (high-contrast Telmi Gold inner border stays crisp!)
     if (glowIntensity > 0.02f) {
-        Uint8 haloA = video_clampAlpha(35.0f + 75.0f * glowIntensity);
-        video_drawRoundedBorderHollow(dst, x - 3, y - 3, width + 6, height + 6,
-                                      CARD_CORNER_RADIUS + 3, 3, 255, 210, 80, haloA);
+        Uint8 ar, ag, ab;
+        video_getAuraRgb(&ar, &ag, &ab);
+        Uint8 haloA = video_clampAlpha(42.0f + 88.0f * glowIntensity);
+        video_drawRoundedBorderHollow(dst, x - 4, y - 4, width + 8, height + 8,
+                                      CARD_CORNER_RADIUS + 4, 4, ar, ag, ab, haloA);
     }
     // Crisp 5px rounded golden border
     video_drawRoundedBorderHollow(dst, x, y, width, height, CARD_CORNER_RADIUS, 5, 255, 186, 0, 255);
@@ -1071,7 +1112,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
     }
 
     // Fast resting path: appSurface already contains the baked lifted card + shadow!
-    // When ambient breathing glow is active, add ONLY the lightweight 3px outer halo (~0.15ms vs 25ms!).
+    // When ambient breathing glow is active, add ONLY the lightweight 4px dynamic outer aura (~0.15ms vs 25ms!).
     SDL_BlitSurface(appSurface, NULL, dst, NULL);
     if (animState.ambient.glowActive && animState.ambient.glowIntensity > 0.02f && focusCardValid) {
         int padX = 5;
@@ -1080,21 +1121,133 @@ static void video_composeBaseTo(SDL_Surface *dst) {
         int ly = focusCardTargetRect.y - padY;
         int lw = focusCardTargetRect.w + 2 * padX;
         int lh = focusCardTargetRect.h + 2 * padY;
-        Uint8 haloA = video_clampAlpha(35.0f + 75.0f * animState.ambient.glowIntensity);
+        Uint8 ar, ag, ab;
+        video_getAuraRgb(&ar, &ag, &ab);
+        Uint8 haloA = video_clampAlpha(42.0f + 88.0f * animState.ambient.glowIntensity);
         video_drawRoundedBorderHollow(dst, lx - 5, ly - 5, lw + 10, lh + 10,
-                                      CARD_CORNER_RADIUS + 5, 3, 255, 210, 80, haloA);
+                                      CARD_CORNER_RADIUS + 5, 4, ar, ag, ab, haloA);
     }
+}
+
+static SDL_Rect video_rectUnion(SDL_Rect a, SDL_Rect b) {
+    if (a.w <= 0 || a.h <= 0) return b;
+    if (b.w <= 0 || b.h <= 0) return a;
+    int x0 = (a.x < b.x) ? a.x : b.x;
+    int y0 = (a.y < b.y) ? a.y : b.y;
+    int x1 = ((a.x + a.w) > (b.x + b.w)) ? (a.x + a.w) : (b.x + b.w);
+    int y1 = ((a.y + a.h) > (b.y + b.h)) ? (a.y + a.h) : (b.y + b.h);
+    SDL_Rect r = {x0, y0, x1 - x0, y1 - y0};
+    return r;
+}
+
+static SDL_Rect video_rectClamp(SDL_Rect r, int maxW, int maxH) {
+    if (r.w <= 0 || r.h <= 0) {
+        SDL_Rect empty = {0, 0, 0, 0};
+        return empty;
+    }
+    int x0 = r.x < 0 ? 0 : r.x;
+    int y0 = r.y < 0 ? 0 : r.y;
+    int x1 = (r.x + r.w) > maxW ? maxW : (r.x + r.w);
+    int y1 = (r.y + r.h) > maxH ? maxH : (r.y + r.h);
+    if (x1 <= x0 || y1 <= y0) {
+        SDL_Rect empty = {0, 0, 0, 0};
+        return empty;
+    }
+    SDL_Rect out = {x0, y0, x1 - x0, y1 - y0};
+    return out;
+}
+
+static SDL_Rect video_computeLightweightOverlayRect(void) {
+    SDL_Rect r = {0, 0, 0, 0};
+    if (animState.hud.barKind != UI_HUD_BAR_NONE && animState.hud.barSlide.value > 0.01f) {
+        SDL_Rect barR = {0, 0, 72, screen->h};
+        r = video_rectUnion(r, barR);
+    }
+    if (animState.ambient.eqEnabled && eqMaxH > 0) {
+        SDL_Rect eqR = {eqPosX - 2, eqPosY - 2, 24, eqMaxH + 4};
+        r = video_rectUnion(r, eqR);
+    }
+    if (animState.ambient.glowActive && animState.ambient.glowIntensity > 0.02f && focusCardValid) {
+        int lx = focusCardTargetRect.x - 5;
+        int ly = focusCardTargetRect.y - 4;
+        int lw = focusCardTargetRect.w + 10;
+        int lh = focusCardTargetRect.h + 8;
+        SDL_Rect auraR = {lx - 12, ly - 12, lw + 24, lh + 24};
+        r = video_rectUnion(r, auraR);
+    }
+    return video_rectClamp(r, screen->w, screen->h);
 }
 
 static void video_presentFrame(void) {
     if (screen == NULL || renderer == NULL || texture == NULL) return;
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
+
+    bool complexOverlay = animState.transition.active ||
+                          animState.focus.active ||
+                          animState.focus.liftActive ||
+                          animState.screenBounce.active ||
+                          animState.toast.active ||
+                          animState.holdRing.active ||
+                          holdRingDirty ||
+                          animState.starPop.active ||
+                          animState.hud.lockSlide.value > 0.01f ||
+                          animState.hud.lockSlide.active;
+
+    SDL_Rect curOverlayDirty = video_computeLightweightOverlayRect();
+
+    // Fast dirty-rect path: when ONLY lightweight overlays (Volume/Brightness bar, Equalizer,
+    // resting Dynamic Aura, or Battery) changed, blit & upload ONLY the dirty sub-rectangle (~10x faster!).
+    if (!textureFullUploadNeeded && !complexOverlay) {
+        SDL_Rect batRect = {525, 0, 96, 28};
+        int curBat = app_battery_getPercentage();
+        SDL_Rect uploadRect = video_rectUnion(curOverlayDirty, prevOverlayDirty);
+        if (curBat != lastDrawnBatteryPct) {
+            uploadRect = video_rectUnion(uploadRect, batRect);
+        }
+        uploadRect = video_rectClamp(uploadRect, screen->w, screen->h);
+
+        if (uploadRect.w > 0 && uploadRect.h > 0) {
+            SDL_BlitSurface(appSurface, &uploadRect, screen, &uploadRect);
+            SDL_SetClipRect(screen, &uploadRect);
+            if (animState.ambient.glowActive && animState.ambient.glowIntensity > 0.02f && focusCardValid) {
+                int lx = focusCardTargetRect.x - 5;
+                int ly = focusCardTargetRect.y - 4;
+                int lw = focusCardTargetRect.w + 10;
+                int lh = focusCardTargetRect.h + 8;
+                Uint8 ar, ag, ab;
+                video_getAuraRgb(&ar, &ag, &ab);
+                Uint8 haloA = video_clampAlpha(42.0f + 88.0f * animState.ambient.glowIntensity);
+                video_drawRoundedBorderHollow(screen, lx - 5, ly - 5, lw + 10, lh + 10,
+                                              CARD_CORNER_RADIUS + 5, 4, ar, ag, ab, haloA);
+            }
+            if (SDL_HasIntersection(&uploadRect, &batRect)) {
+                video_showBattery();
+                lastDrawnBatteryPct = curBat;
+            }
+            video_showEqualizer();
+            video_showBar();
+            SDL_SetClipRect(screen, NULL);
+
+            const Uint8 *srcPtr = (const Uint8 *) screen->pixels +
+                                  uploadRect.y * screen->pitch +
+                                  uploadRect.x * screen->format->BytesPerPixel;
+            SDL_UpdateTexture(texture, &uploadRect, srcPtr, screen->pitch);
+            SDL_RenderCopy(renderer, texture, NULL, NULL);
+            SDL_RenderPresent(renderer);
+            lastAnimPresentMs = SDL_GetTicks();
+        }
+        prevOverlayDirty = curOverlayDirty;
+        holdRingDirty = false;
+        return;
+    }
+
     video_composeBaseTo(screen);
 
     bool fadingDark = animState.transition.active && animState.transition.type == UI_TRANS_FADE_TO_BLACK;
     if (!fadingDark) {
         video_showBattery();
+        lastDrawnBatteryPct = app_battery_getPercentage();
         video_showEqualizer();
         video_showStarPop();
         video_showAppLock();
@@ -1109,9 +1262,14 @@ static void video_presentFrame(void) {
     SDL_RenderPresent(renderer);
     lastAnimPresentMs = SDL_GetTicks();
     holdRingDirty = false;
+    prevOverlayDirty = curOverlayDirty;
+    // If a complex overlay/transition was active on this frame, ensure the next frame does a clean full upload
+    // so finishing edges (toast/lock/holdRing/focus) can never leave pixels behind.
+    textureFullUploadNeeded = complexOverlay;
 }
 
 void video_applyToVideo(void) {
+    textureFullUploadNeeded = true;
     if (pendingTransType != UI_TRANS_NONE) {
         UiTransitionType t = pendingTransType;
         uint32_t dur = pendingTransDurationMs;
@@ -1215,9 +1373,13 @@ void video_anim_cancelAll(void) {
     ui_spring_setTarget(&animState.hud.barSlide, animState.hud.barSlide.target, true);
     ui_spring_setTarget(&animState.hud.barFill, animState.hud.barFill.target, true);
     ui_spring_setTarget(&animState.hud.lockSlide, animState.hud.lockSlide.target, true);
+    ui_spring_setTarget(&animState.ambient.auraR, animState.ambient.auraR.target, true);
+    ui_spring_setTarget(&animState.ambient.auraG, animState.ambient.auraG.target, true);
+    ui_spring_setTarget(&animState.ambient.auraB, animState.ambient.auraB.target, true);
     if (animState.hud.barSlide.value <= 0.01f) {
         animState.hud.barKind = UI_HUD_BAR_NONE;
     }
+    textureFullUploadNeeded = true;
 }
 
 void video_anim_prepareZoom(UiTransitionType type, UiRect heroRect, uint32_t durationMs) {
@@ -1265,6 +1427,17 @@ void video_anim_captureFocusCard(int x, int y, int w, int h) {
     focusCardTargetRect.w = w;
     focusCardTargetRect.h = h;
     focusCardValid = true;
+
+    // Sample vibrant dominant accent color from the cover for the dynamic breathing aura (~0.03ms)
+    uint8_t ar = 255, ag = 210, ab = 80;
+    ui_anim_extractAccentColor((const uint32_t *) focusCardSurface->pixels,
+                               focusCardSurface->w, focusCardSurface->h,
+                               focusCardSurface->pitch / 4,
+                               focusCardSurface->format->Rshift,
+                               focusCardSurface->format->Gshift,
+                               focusCardSurface->format->Bshift,
+                               &ar, &ag, &ab);
+    ui_anim_setAuraColor(&animState, ar, ag, ab, SDL_GetTicks());
 }
 
 void video_anim_drawRestingFocusCard(int x, int y, int w, int h) {
@@ -1356,6 +1529,11 @@ void video_anim_tick(void) {
     }
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
+    if (animState.ambient.eqEnabled) {
+        float liveBars[3] = {0.14f, 0.14f, 0.14f};
+        bool hasLive = audio_getLiveEqBars(liveBars);
+        ui_anim_setLiveEqBars(&animState, liveBars, hasLive);
+    }
     bool highRate = ui_anim_isActive(&animState) || holdRingDirty;
     bool ambientOnly = !highRate && ui_anim_isAmbientActive(&animState);
     if (!highRate && !ambientOnly) {
@@ -1402,6 +1580,24 @@ void video_displayBlackScreen(void) {
     video_applyToVideo();
 }
 
+static void video_drawVersionOverlay(SDL_Surface *dst) {
+    if (dst == NULL || fontBold18 == NULL) return;
+    char verPath[512];
+    hal_path(verPath, sizeof(verPath), ".tmp_update/telmiVersion/version.txt");
+    char *verStr = (char *) file_read(verPath);
+    if (verStr != NULL) {
+        if (verStr[0] != '\0') {
+            SDL_Surface *verSurf = TTF_RenderUTF8_Blended(fontBold18, verStr, colorWhite);
+            if (verSurf != NULL) {
+                SDL_Rect dstRect = {20, 450 - verSurf->h / 2, 0, 0};
+                SDL_BlitSurface(verSurf, NULL, dst, &dstRect);
+                SDL_FreeSurface(verSurf);
+            }
+        }
+        free(verStr);
+    }
+}
+
 void video_displayBootSplash(void) {
     char imagePath[640];
     snprintf(imagePath, sizeof(imagePath), "%sbootScreen.png", video_systemResDir());
@@ -1411,27 +1607,110 @@ void video_displayBootSplash(void) {
         SDL_BlitSurface(bg, NULL, screen, NULL);
         SDL_FreeSurface(bg);
     }
-    char verPath[512];
-    hal_path(verPath, sizeof(verPath), ".tmp_update/telmiVersion/version.txt");
-    char *verStr = (char *) file_read(verPath);
-    if (verStr != NULL) {
-        if (verStr[0] != '\0' && fontBold18 != NULL) {
-            SDL_Surface *verSurf = TTF_RenderUTF8_Blended(fontBold18, verStr, colorWhite);
-            if (verSurf != NULL) {
-                SDL_Rect dstRect = {20, 450 - verSurf->h / 2, 0, 0};
-                SDL_BlitSurface(verSurf, NULL, screen, &dstRect);
-                SDL_FreeSurface(verSurf);
-            }
-        }
-        free(verStr);
-    }
+    video_drawVersionOverlay(screen);
     if (appSurface != NULL) {
         SDL_BlitSurface(screen, NULL, appSurface, NULL);
     }
+    textureFullUploadNeeded = true;
     SDL_RenderClear(renderer);
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
+}
+
+static void video_touchOffOrderDone(void) {
+#ifdef PLATFORM_MIYOOMINI
+    FILE *fp = fopen("/tmp/.offOrder_done", "wb");
+    if (fp != NULL) {
+        fclose(fp);
+    }
+#endif
+}
+
+static void video_presentFullDirect(void) {
+    if (screen == NULL || renderer == NULL || texture == NULL) return;
+    SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
+    SDL_RenderCopy(renderer, texture, NULL, NULL);
+    SDL_RenderPresent(renderer);
+}
+
+void video_displayGoodnight(bool lowBattery) {
+    // Dark bedtime auto-sleep / sleep timer: keep LCD 100% dark & silent in a sleeping kid's room!
+    if (!hal_display_isEnabled() && !lowBattery) {
+        video_touchOffOrderDone();
+        return;
+    }
+    if (screen == NULL || appSurface == NULL || renderer == NULL || texture == NULL) {
+        video_touchOffOrderDone();
+        return;
+    }
+    if (lowBattery && !hal_display_isEnabled()) {
+        hal_display_setScreen(true);
+    }
+
+    // Snapshot whatever is currently visible on LCD as the starting frame
+    if (prevFrameSurface != NULL) {
+        SDL_BlitSurface(screen, NULL, prevFrameSurface, NULL);
+    }
+
+    // Compose the target goodbye / low-battery screen into appSurface
+    char imagePath[640];
+    snprintf(imagePath, sizeof(imagePath), "%s%s", video_systemResDir(),
+             lowBattery ? "lowBat.png" : "Screen_Off.png");
+    SDL_Surface *endImg = IMG_Load(imagePath);
+    SDL_FillRect(appSurface, NULL, 0);
+    if (endImg != NULL) {
+        SDL_Rect dstRect = {(appSurface->w - endImg->w) / 2, (appSurface->h - endImg->h) / 2, 0, 0};
+        SDL_BlitSurface(endImg, NULL, appSurface, &dstRect);
+        SDL_FreeSurface(endImg);
+    }
+    if (!lowBattery) {
+        video_drawVersionOverlay(appSurface);
+    }
+
+    if (animState.enabled && prevFrameSurface != NULL) {
+        // 1. Silky 300ms cross-fade from current screen into Screen_Off.png (or 200ms into lowBat.png)
+        uint32_t crossMs = lowBattery ? 200u : 300u;
+        uint32_t t0 = SDL_GetTicks();
+        while (true) {
+            uint32_t elapsed = SDL_GetTicks() - t0;
+            float p = (elapsed >= crossMs) ? 1.0f : ui_anim_easeOutCubic((float) elapsed / (float) crossMs);
+            SDL_BlitSurface(prevFrameSurface, NULL, screen, NULL);
+            SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_BLEND);
+            SDL_SetSurfaceAlphaMod(appSurface, video_clampAlpha(255.0f * p));
+            SDL_BlitSurface(appSurface, NULL, screen, NULL);
+            SDL_SetSurfaceAlphaMod(appSurface, 255);
+            SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_NONE);
+            video_presentFullDirect();
+            if (elapsed >= crossMs) break;
+            SDL_Delay(14);
+        }
+
+        // 2. Cozy brief hold (lets kid see goodbye screen while audio finishes 250ms smooth fade-out)
+        SDL_Delay(lowBattery ? 800u : 280u);
+
+        // 3. Gentle 240ms fade to black before power-off
+        uint32_t fadeMs = 240u;
+        t0 = SDL_GetTicks();
+        while (true) {
+            uint32_t elapsed = SDL_GetTicks() - t0;
+            float p = (elapsed >= fadeMs) ? 1.0f : ui_anim_easeOutCubic((float) elapsed / (float) fadeMs);
+            SDL_BlitSurface(appSurface, NULL, screen, NULL);
+            video_blendDimRect(screen, 0, 0, screen->w, screen->h, video_clampAlpha(255.0f * p));
+            video_presentFullDirect();
+            if (elapsed >= fadeMs) break;
+            SDL_Delay(14);
+        }
+    } else {
+        SDL_BlitSurface(appSurface, NULL, screen, NULL);
+        video_presentFullDirect();
+        SDL_Delay(lowBattery ? 900u : 350u);
+    }
+
+    SDL_FillRect(screen, NULL, 0);
+    video_presentFullDirect();
+    textureFullUploadNeeded = true;
+    video_touchOffOrderDone();
 }
 
 SDL_Surface *video_createAppSnapshot(void) {
@@ -1453,8 +1732,8 @@ void video_restoreAppSurface(SDL_Surface *src) {
     }
 }
 
-void video_audio_init(void) {
-    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
+void video_initCore(void) {
+    SDL_Init(SDL_INIT_VIDEO);
 #ifdef PLATFORM_MIYOOMINI
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
@@ -1462,7 +1741,6 @@ void video_audio_init(void) {
 #endif
     IMG_Init(IMG_INIT_PNG);
     TTF_Init();
-    mp3_reader_init();
 
     window = SDL_CreateWindow("TelmiOS Unleashed", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               hal_display_width(), hal_display_height(), SDL_WINDOW_SHOWN);
@@ -1480,6 +1758,9 @@ void video_audio_init(void) {
         SDL_SetSurfaceBlendMode(dimOverlaySurface, SDL_BLENDMODE_BLEND);
     }
     ui_anim_init(&animState, true);
+    textureFullUploadNeeded = true;
+    prevOverlayDirty.x = prevOverlayDirty.y = prevOverlayDirty.w = prevOverlayDirty.h = 0;
+    lastDrawnBatteryPct = -999;
 
 #ifdef PLATFORM_MIYOOMINI
     texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
@@ -1487,16 +1768,37 @@ void video_audio_init(void) {
     texture = SDL_CreateTexture(renderer, screen->format->format, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
 #endif
 
+    // Open ONLY fontBold18 before presenting Frame 0 bootScreen.png (~150ms faster first frame!)
+    char boldFont[640];
+    snprintf(boldFont, sizeof(boldFont), "%sExo2-Bold.ttf", video_systemResDir());
+    fontBold18 = TTF_OpenFont(boldFont, 18);
+    videoRemainingInitialized = false;
+}
+
+void video_initRemaining(void) {
+    if (videoRemainingInitialized) return;
+    videoRemainingInitialized = true;
+
     char boldFont[640], regFont[640];
     snprintf(boldFont, sizeof(boldFont), "%sExo2-Bold.ttf", video_systemResDir());
     snprintf(regFont, sizeof(regFont), "%sExo2-Regular.ttf", video_systemResDir());
 
     fontBold24 = TTF_OpenFont(boldFont, 24);
     fontBold20 = TTF_OpenFont(boldFont, 20);
-    fontBold18 = TTF_OpenFont(boldFont, 18);
+    if (fontBold18 == NULL) {
+        fontBold18 = TTF_OpenFont(boldFont, 18);
+    }
     fontRegular20 = TTF_OpenFont(regFont, 20);
     fontRegular18 = TTF_OpenFont(regFont, 18);
     fontRegular16 = TTF_OpenFont(regFont, 16);
+
+    SDL_InitSubSystem(SDL_INIT_AUDIO);
+    mp3_reader_init();
+}
+
+void video_audio_init(void) {
+    video_initCore();
+    video_initRemaining();
 }
 
 void video_audio_quit(void) {
@@ -1510,15 +1812,18 @@ void video_audio_quit(void) {
         SDL_FreeSurface(toastTextCache);
         toastTextCache = NULL;
     }
-    if (fontBold24) TTF_CloseFont(fontBold24);
-    if (fontBold20) TTF_CloseFont(fontBold20);
-    if (fontBold18) TTF_CloseFont(fontBold18);
-    if (fontRegular20) TTF_CloseFont(fontRegular20);
-    if (fontRegular18) TTF_CloseFont(fontRegular18);
-    if (fontRegular16) TTF_CloseFont(fontRegular16);
+    if (fontBold24) { TTF_CloseFont(fontBold24); fontBold24 = NULL; }
+    if (fontBold20) { TTF_CloseFont(fontBold20); fontBold20 = NULL; }
+    if (fontBold18) { TTF_CloseFont(fontBold18); fontBold18 = NULL; }
+    if (fontRegular20) { TTF_CloseFont(fontRegular20); fontRegular20 = NULL; }
+    if (fontRegular18) { TTF_CloseFont(fontRegular18); fontRegular18 = NULL; }
+    if (fontRegular16) { TTF_CloseFont(fontRegular16); fontRegular16 = NULL; }
     TTF_Quit();
 
-    mp3_reader_quit();
+    if (videoRemainingInitialized) {
+        mp3_reader_quit();
+        videoRemainingInitialized = false;
+    }
 
     if (dimOverlaySurface) SDL_FreeSurface(dimOverlaySurface);
     if (focusCardSurface) SDL_FreeSurface(focusCardSurface);

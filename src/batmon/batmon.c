@@ -8,7 +8,7 @@ int main(int argc, char *argv[])
 {
     getDeviceModel();
     FILE *fp;
-    int old_percentage = -1, current_percentage, warn_at = 15;
+    int old_percentage = -1, current_percentage = -1, warn_at = 15;
 
     atexit(cleanup);
     signal(SIGINT, sigHandler);

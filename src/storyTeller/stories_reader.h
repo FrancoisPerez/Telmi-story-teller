@@ -6,6 +6,7 @@
 // Background pre-scan started behind Frame 0 boot splash.
 void stories_preloadStart(void);
 void stories_preloadWait(void);
+void stories_shutdown(void);
 
 void stories_init(void);
 void stories_initNightMode(void);

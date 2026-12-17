@@ -1,6 +1,7 @@
 #include "hal_hw.h"
 #include "hal_paths.h"
 #include "app_parameters.h"
+#include "atomic_file.h"
 #include "time_util.h"
 
 #include <fcntl.h>
@@ -41,13 +42,31 @@ void hal_writeLog(const char *tag, const char *msg) {
 }
 
 void hal_fileSave(const char *path, const char *fmt, ...) {
-    FILE *fp = fopen(path, "w+");
-    if (fp != NULL) {
-        va_list args;
-        va_start(args, fmt);
-        vfprintf(fp, fmt, args);
-        va_end(args);
-        fclose(fp);
+    if (path == NULL || fmt == NULL) return;
+    va_list args;
+    va_start(args, fmt);
+    va_list argsCopy;
+    va_copy(argsCopy, args);
+    int needed = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+    if (needed < 0) {
+        va_end(argsCopy);
+        return;
+    }
+    char stackBuf[1024];
+    char *buf = stackBuf;
+    if ((size_t) needed >= sizeof(stackBuf)) {
+        buf = (char *) malloc((size_t) needed + 1u);
+        if (buf == NULL) {
+            va_end(argsCopy);
+            return;
+        }
+    }
+    vsnprintf(buf, (size_t) needed + 1u, fmt, argsCopy);
+    va_end(argsCopy);
+    atomic_write_bytes(path, buf, (size_t) needed);
+    if (buf != stackBuf) {
+        free(buf);
     }
 }
 

@@ -474,6 +474,51 @@ void audio_setLoudnessBoost(bool enabled) {
     pthread_mutex_unlock(&audioMutex);
 }
 
+void audio_setAutoLevel(bool enabled) {
+    pthread_mutex_lock(&audioMutex);
+    audioDsp.autoLevelEnabled = enabled;
+    if (!enabled) {
+        audioDsp.agcGain = 1.0f;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_setWarmEq(bool enabled) {
+    pthread_mutex_lock(&audioMutex);
+    audioDsp.warmEqEnabled = enabled;
+    if (!enabled) {
+        audioDsp.warmLpState[0] = 0.0f;
+        audioDsp.warmLpState[1] = 0.0f;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+bool audio_getLiveEqBars(float out[3]) {
+    if (out == NULL) return false;
+    pthread_mutex_lock(&audioMutex);
+    bool active = isPlaying && !isFinished && !isPaused;
+    if (active) {
+        out[0] = audioDsp.liveEqBars[0];
+        out[1] = audioDsp.liveEqBars[1];
+        out[2] = audioDsp.liveEqBars[2];
+    } else {
+        out[0] = 0.14f;
+        out[1] = 0.14f;
+        out[2] = 0.14f;
+    }
+    pthread_mutex_unlock(&audioMutex);
+    return active;
+}
+
+void audio_startShutdownFade(int durationMs) {
+    pthread_mutex_lock(&audioMutex);
+    if (isPlaying && !isFinished && !isPaused) {
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, durationMs, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_PAUSE);
+        if (r.requestPause) isPaused = true;
+    }
+    pthread_mutex_unlock(&audioMutex);
+}
+
 void audio_syncPowerState(void) {
     pthread_mutex_lock(&audioMutex);
     bool shouldPause = (!mpgStreamOpen) || isFinished || (isPaused && audioDsp.fadeAction == AUDIO_DSP_FADE_NONE);

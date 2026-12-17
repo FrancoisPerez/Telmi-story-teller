@@ -112,8 +112,15 @@ typedef struct {
     float glowIntensity; // 0..1 subtle breathing modulation
     bool glowActive;
 
+    // Dynamic cover-sampled aura RGB springs (smooth cross-fade between books)
+    UiSpring auraR;
+    UiSpring auraG;
+    UiSpring auraB;
+
     bool eqEnabled;
-    float eqBars[3]; // 0.15..1.0 dancing heights
+    bool eqUseLive;
+    float eqLiveTargets[3];
+    float eqBars[3]; // 0.14..1.0 dancing heights
     uint32_t lastAmbientTickMs;
 } UiAmbientAnim;
 
@@ -168,7 +175,12 @@ void ui_anim_triggerStarPop(UiAnimState *state, int cx, int cy, bool added, uint
 
 void ui_anim_setAmbientGlow(UiAnimState *state, bool enabled, uint32_t nowMs);
 void ui_anim_touchActivity(UiAnimState *state, uint32_t nowMs);
+void ui_anim_setAuraColor(UiAnimState *state, uint8_t r, uint8_t g, uint8_t b, uint32_t nowMs);
+void ui_anim_extractAccentColor(const uint32_t *pixels, int w, int h, int pitchPixels,
+                                uint32_t rShift, uint32_t gShift, uint32_t bShift,
+                                uint8_t *outR, uint8_t *outG, uint8_t *outB);
 void ui_anim_setAmbientEq(UiAnimState *state, bool enabled, uint32_t nowMs);
+void ui_anim_setLiveEqBars(UiAnimState *state, const float bars[3], bool hasLiveAudio);
 
 void ui_anim_hudSyncBar(UiAnimState *state, UiHudBarKind kind, bool visible,
                         int fillHeight, int maxHeight, uint32_t nowMs);

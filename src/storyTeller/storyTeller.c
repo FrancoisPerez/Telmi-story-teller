@@ -18,18 +18,21 @@ int main(int argc, char *argv[]) {
     srand((unsigned int) time(NULL));
 
     hal_display_init();
-    video_audio_init();
+    video_initCore();
 
     // Frame 0: render boot splash immediately inside storyTeller (single-process fast boot)
-    // while pre-scanning Stories/ + Saves/ on a background worker thread!
+    // while pre-scanning Stories/ + Saves/ + orphan cache pruning on a background worker thread
+    // and loading the remaining 5 fonts + ALSA audio in parallel!
     video_displayBootSplash();
     stories_preloadStart();
+    video_initRemaining();
 
     hal_settings_init();
     hal_hw_initModel();
     parameters_init();
     video_anim_setEnabled(parameters_getUiAnimations());
     audio_setLoudnessBoost(parameters_getAudioLoudnessBoost());
+    audio_setAutoLevel(parameters_getAudioAutoLevel());
     hal_haptics_init();
     hal_headphone_init();
     hal_hall_init();
@@ -48,10 +51,14 @@ int main(int argc, char *argv[]) {
     bool startHoldPressed = false;
     bool startHoldTriggered = false;
     unsigned long startHoldPressedMs = 0;
+    bool isCriticalBatteryExit = false;
 
     while (1) {
+        if (app_battery_isCritical(parameters_getLowBatteryShutdownPercent())) {
+            isCriticalBatteryExit = true;
+            goto exit_loop;
+        }
         if (autosleep_isSleepingTime() ||
-            app_battery_isCritical(parameters_getLowBatteryShutdownPercent()) ||
             (startPowerPressed && (get_time() - startPowerPressedTime) > 1)) {
             goto exit_loop;
         }
@@ -283,10 +290,11 @@ int main(int argc, char *argv[]) {
     }
 
 exit_loop:
-    stories_preloadWait();
     hal_input_quit();
+    audio_startShutdownFade(250);
+    video_displayGoodnight(isCriticalBatteryExit);
+    stories_shutdown();
     app_save();
-    hal_display_setScreen(true);
     video_audio_quit();
     hal_hw_shutdown();
     return EXIT_SUCCESS;

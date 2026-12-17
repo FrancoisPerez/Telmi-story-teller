@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "app_parameters.h"
+#include "atomic_file.h"
 #include "audio_dsp.h"
 #include "battery_guard.h"
 #include "hal_paths.h"
@@ -16,6 +17,11 @@
 #include "time_util.h"
 #include "ui_anim.h"
 #include "cjson/cJSON.h"
+
+static const char *test_tmpDir(void) {
+    const char *env = getenv("TMPDIR");
+    return (env != NULL && env[0] != '\0') ? env : "/tmp";
+}
 
 static void test_hal_paths(void) {
     char out[256];
@@ -79,6 +85,85 @@ static void test_audio_dsp(void) {
     for (int i = 0; i < 40; ++i) buf[i] = 15000;
     r = audio_dsp_processPcm(&dsp, (uint8_t *) buf, sizeof(buf), (int) sizeof(buf), 2);
     assert(r.requestPause && r.sleepCompleted && dsp.sleepFadeCompleted);
+
+    // 4. Silence-gated RMS auto-leveler boosts quiet speech, ducks loud speech, freezes on silence
+    audio_dsp_init(&dsp);
+    dsp.autoLevelEnabled = true;
+    int16_t pcm[256]; // 128 stereo frames
+    // Quiet speech (~0.05 RMS, well above noise gate 0.015) -> agcGain rises above 1.0
+    for (int b = 0; b < 8; ++b) {
+        for (int i = 0; i < 256; ++i) pcm[i] = 1600;
+        audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    }
+    assert(dsp.agcGain > 1.25f && dsp.agcGain <= 2.01f);
+    float gainBeforeSilence = dsp.agcGain;
+    // Near-silence hiss (~0.003 RMS, below 0.015 gate) -> agcGain MUST NOT pump!
+    for (int b = 0; b < 8; ++b) {
+        for (int i = 0; i < 256; ++i) pcm[i] = 90;
+        audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    }
+    assert(fabsf(dsp.agcGain - gainBeforeSilence) < 0.0001f);
+    // Loud track (~0.60 RMS) -> agcGain gently ducks below 1.0
+    for (int b = 0; b < 12; ++b) {
+        for (int i = 0; i < 256; ++i) pcm[i] = 20000;
+        audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    }
+    assert(dsp.agcGain < 0.85f && dsp.agcGain >= 0.64f);
+
+    // 5. Warm Night Mode low-pass EQ attenuates harsh high-frequency Nyquist alternating tone
+    audio_dsp_init(&dsp);
+    dsp.autoLevelEnabled = false;
+    dsp.warmEqEnabled = true;
+    for (int i = 0; i < 128; ++i) {
+        int16_t v = (i & 1) ? 16000 : -16000;
+        pcm[i * 2] = v;
+        pcm[i * 2 + 1] = v;
+    }
+    audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    assert(abs(pcm[200]) < 8000); // attenuated strongly vs 16000 input!
+
+    // 6. Live 3-band voice-reactive equalizer responds strongly to speech vs silence
+    audio_dsp_init(&dsp);
+    dsp.autoLevelEnabled = false;
+    for (int i = 0; i < 128; ++i) {
+        int16_t v = (int16_t) (18000.0 * sin((double) i * 0.35));
+        pcm[i * 2] = v;
+        pcm[i * 2 + 1] = v;
+    }
+    audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    assert(dsp.liveEqBars[0] > 0.35f || dsp.liveEqBars[1] > 0.35f);
+    assert(dsp.liveEqBars[0] <= 1.0f && dsp.liveEqBars[1] <= 1.0f && dsp.liveEqBars[2] <= 1.0f);
+}
+
+static void test_atomic_file(void) {
+    char path[512], tmpPath[540];
+    snprintf(path, sizeof(path), "%s/telmi_unit_atomic.json", test_tmpDir());
+    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
+    remove(path);
+    remove(tmpPath);
+
+    assert(atomic_write_text(path, "{\"version\":1}"));
+    assert(access(tmpPath, F_OK) != 0); // no stray .tmp left behind!
+
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    assert(n == 13 && strcmp(buf, "{\"version\":1}") == 0);
+
+    // Atomic overwrite replaces cleanly
+    assert(atomic_write_text(path, "{\"version\":2,\"ok\":true}"));
+    fp = fopen(path, "rb");
+    assert(fp != NULL);
+    memset(buf, 0, sizeof(buf));
+    n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    assert(strcmp(buf, "{\"version\":2,\"ok\":true}") == 0);
+
+    // Invalid directory fails cleanly without crashing
+    assert(!atomic_write_text("/nonexistent_dir_telmi_xyz/file.json", "abc"));
+    remove(path);
 }
 
 static void test_nodes_index(void) {
@@ -118,8 +203,10 @@ static void test_nodes_index(void) {
 }
 
 static void test_thumb_cache(void) {
-    const char *tmpDir = "/tmp/telmi_unit_thumbs";
-    const char *srcFile = "/tmp/telmi_unit_src_cover.png";
+    char tmpDir[512], srcFile[512], orphanSrc[512], strayTmp[560];
+    snprintf(tmpDir, sizeof(tmpDir), "%s/telmi_unit_thumbs", test_tmpDir());
+    snprintf(srcFile, sizeof(srcFile), "%s/telmi_unit_src_cover.png", test_tmpDir());
+    snprintf(orphanSrc, sizeof(orphanSrc), "%s/telmi_unit_orphan_cover.png", test_tmpDir());
     FILE *fp = fopen(srcFile, "wb");
     assert(fp != NULL);
     const char *dummy = "DUMMY_PNG_CONTENT_FOR_STAT";
@@ -133,7 +220,13 @@ static void test_thumb_cache(void) {
     assert(thumb_downscaleArgb(src, 8, 8, 8, 4, 4, dst));
     for (int i = 0; i < 16; ++i) assert(dst[i] == 0xFFFF8000u);
 
+    // Verify exact RGB565 packing (R=255->31, G=128->32, B=0->0 => 0xFC00)
+    uint16_t packed565[16];
+    thumb_argbToRgb565(dst, packed565, 16);
+    for (int i = 0; i < 16; ++i) assert(packed565[i] == 0xFC00u);
+
     assert(thumb_cache_saveArgb(tmpDir, srcFile, 4, dst, 4, 4));
+    assert(thumb_cache_hasValid(tmpDir, srcFile, 4));
 
     ThumbImage loaded;
     assert(thumb_cache_load(tmpDir, srcFile, 4, &loaded));
@@ -146,6 +239,7 @@ static void test_thumb_cache(void) {
     assert(fp != NULL);
     fwrite("LONGER_MODIFIED_CONTENT_1234567890", 1, 34, fp);
     fclose(fp);
+    assert(!thumb_cache_hasValid(tmpDir, srcFile, 4));
     assert(!thumb_cache_load(tmpDir, srcFile, 4, &loaded));
 
     // Save translucent image -> stored as ARGB8888
@@ -155,7 +249,26 @@ static void test_thumb_cache(void) {
     assert(loaded.pixfmt == THUMB_FMT_ARGB8888 && loaded.byteSize == 4 * 4 * 4);
     thumb_image_free(&loaded);
 
+    // Self-cleaning cache: save second thumb + stray .tmp, delete orphan source -> prune removes ONLY orphan + .tmp!
+    fp = fopen(orphanSrc, "wb");
+    assert(fp != NULL);
+    fwrite("ORPHAN_COVER_DATA", 1, 17, fp);
+    fclose(fp);
+    assert(thumb_cache_saveArgb(tmpDir, orphanSrc, 4, dst, 4, 4));
+    snprintf(strayTmp, sizeof(strayTmp), "%s/stale_partial.tmp", tmpDir);
+    fp = fopen(strayTmp, "wb");
+    assert(fp != NULL);
+    fwrite("partial", 1, 7, fp);
+    fclose(fp);
+
+    remove(orphanSrc);
+    int pruned = thumb_cache_pruneOrphans(tmpDir);
+    assert(pruned >= 2);
+    assert(thumb_cache_hasValid(tmpDir, srcFile, 4)); // live cover kept!
+    assert(access(strayTmp, F_OK) != 0);              // stray .tmp deleted!
+
     remove(srcFile);
+    thumb_cache_pruneOrphans(tmpDir);
 }
 
 static void test_music_meta(void) {
@@ -203,7 +316,8 @@ static void test_battery_guard(void) {
 }
 
 static void test_parameters(void) {
-    const char *pFile = "/tmp/telmi_unit_params.json";
+    char pFile[512];
+    snprintf(pFile, sizeof(pFile), "%s/telmi_unit_params.json", test_tmpDir());
     FILE *fp = fopen(pFile, "w");
     assert(fp != NULL);
     fprintf(fp,
@@ -215,6 +329,8 @@ static void test_parameters(void) {
         "\"storyResumeRewindSeconds\": 99,"
         "\"lowBatteryShutdownPercent\": -5,"
         "\"audioLoudnessBoost\": true,"
+        "\"audioAutoLevel\": false,"
+        "\"nightModeWarmAudio\": false,"
         "\"nightModeRememberPlaylist\": true,"
         "\"hapticFeedback\": false,"
         "\"uiAnimations\": false"
@@ -224,6 +340,8 @@ static void test_parameters(void) {
 
     parameters_resetDefaults();
     assert(parameters_getUiAnimations());
+    assert(parameters_getAudioAutoLevel());
+    assert(parameters_getNightModeWarmAudio());
     parameters_initFromPath(pFile);
     assert(parameters_getAudioVolumeMax() == 15);
     parameters_setNightModeActive(true);
@@ -234,6 +352,8 @@ static void test_parameters(void) {
     assert(parameters_getStoryResumeRewindSeconds() == 60); // clamped
     assert(parameters_getLowBatteryShutdownPercent() == 0); // clamped
     assert(parameters_getAudioLoudnessBoost());
+    assert(!parameters_getAudioAutoLevel());
+    assert(!parameters_getNightModeWarmAudio());
     assert(parameters_getNightModeRememberPlaylist());
     assert(!parameters_getHapticFeedback());
     assert(!parameters_getUiAnimations());
@@ -346,15 +466,41 @@ static void test_ui_anim(void) {
     assert(!anim.ambient.glowActive && anim.ambient.glowIntensity == 0.0f);
 
     ui_anim_setAmbientEq(&anim, true, 16000);
-    ui_anim_tick(&anim, 16100);
-    assert(anim.ambient.eqBars[0] > 0.0f && anim.ambient.eqBars[0] <= 1.0f);
-    ui_anim_setAmbientEq(&anim, false, 16200);
+    float liveIn[3] = {0.85f, 0.45f, 0.92f};
+    ui_anim_setLiveEqBars(&anim, liveIn, true);
+    for (uint32_t t = 16060; t <= 16600; t += 60) {
+        ui_anim_tick(&anim, t);
+    }
+    assert(anim.ambient.eqBars[0] > 0.70f && anim.ambient.eqBars[2] > 0.75f);
+    ui_anim_setAmbientEq(&anim, false, 16700);
 
-    // 9. uiAnimations=false instant fallback
+    // 9. Dynamic Cover Aura extraction (vibrant jewel tone vs monochrome gold fallback) & RGB cross-fade
+    uint32_t tealCover[32 * 32];
+    for (int i = 0; i < 32 * 32; ++i) tealCover[i] = 0xFF12B8A6u; // vibrant teal
+    uint8_t ar = 0, ag = 0, ab = 0;
+    ui_anim_extractAccentColor(tealCover, 32, 32, 32, 16, 8, 0, &ar, &ag, &ab);
+    assert(ag > 200 && ab > 180 && ar < 100); // lifted luminous teal jewel tone!
+
+    uint32_t bwCover[32 * 32];
+    for (int i = 0; i < 32 * 32; ++i) bwCover[i] = (i & 1) ? 0xFFF0F0F0u : 0xFF202020u;
+    ui_anim_extractAccentColor(bwCover, 32, 32, 32, 16, 8, 0, &ar, &ag, &ab);
+    assert(ar == 255 && ag == 210 && ab == 80); // monochrome falls back cleanly to cozy Telmi Gold!
+
+    ui_anim_setAmbientGlow(&anim, true, 17000);
+    ui_anim_setAuraColor(&anim, 40, 220, 210, 17000);
+    assert(ui_anim_isActive(&anim));
+    for (uint32_t t = 17016; t <= 18000; t += 16) {
+        ui_anim_tick(&anim, t);
+    }
+    assert(fabsf(anim.ambient.auraR.value - 40.0f) < 1.5f);
+    assert(fabsf(anim.ambient.auraG.value - 220.0f) < 1.5f);
+    assert(fabsf(anim.ambient.auraB.value - 210.0f) < 1.5f);
+
+    // 10. uiAnimations=false instant fallback
     ui_anim_setEnabled(&anim, false);
     assert(!ui_anim_isActive(&anim) && !ui_anim_isAmbientActive(&anim));
     assert(anim.hud.barSlide.value == 1.0f);
-    ui_anim_startTransition(&anim, UI_TRANS_PUSH, 17000, 240, tile);
+    ui_anim_startTransition(&anim, UI_TRANS_PUSH, 19000, 240, tile);
     assert(!anim.transition.active && !ui_anim_isActive(&anim));
 }
 
@@ -362,12 +508,13 @@ int main(void) {
     test_hal_paths();
     test_time_util();
     test_audio_dsp();
+    test_atomic_file();
     test_nodes_index();
     test_thumb_cache();
     test_music_meta();
     test_battery_guard();
     test_parameters();
     test_ui_anim();
-    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (9 suites)\n");
+    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (10 suites)\n");
     return 0;
 }

@@ -24,11 +24,15 @@ extern SDL_Color colorPurple;
 extern SDL_Color colorOrange;
 extern SDL_Color colorRed;
 
+void video_initCore(void);
+void video_initRemaining(void);
 void video_audio_init(void);
 void video_audio_quit(void);
 
 const char *video_systemResDir(void);
+const char *video_getThumbCacheDir(void);
 void video_displayBootSplash(void);
+void video_displayGoodnight(bool lowBattery);
 
 void video_screenBlack(void);
 void video_drawRectangle(int x, int y, int width, int height, Uint8 r, Uint8 g, Uint8 b);

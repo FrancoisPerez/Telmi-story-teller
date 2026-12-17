@@ -25,13 +25,18 @@ bool thumb_downscaleArgb(
     uint32_t *dstPixels
 );
 
-// Pack ARGB8888 into RGB565 (returns true if all pixels are opaque alpha == 255).
+// Pack ARGB8888 into RGB565 (NEON SIMD accelerated on ARMv7, scalar fallback elsewhere).
 bool thumb_isOpaqueArgb(const uint32_t *pixels, int width, int height);
 void thumb_argbToRgb565(const uint32_t *src, uint16_t *dst, int count);
 
 // Persistent disk cache in `cacheDir` (e.g. "<root>/.cache/thumbs").
 // Invalidated automatically whenever source image file size or mtime changes.
+bool thumb_cache_hasValid(const char *cacheDir, const char *srcPath, int reqWidth);
 bool thumb_cache_load(const char *cacheDir, const char *srcPath, int reqWidth, ThumbImage *outImg);
 bool thumb_cache_saveArgb(const char *cacheDir, const char *srcPath, int reqWidth, const uint32_t *argbPixels, int width, int height);
+
+// Self-cleaning cache: removes orphaned/corrupt .raw files whose source image no longer exists on SD.
+// Returns the number of pruned cache files.
+int thumb_cache_pruneOrphans(const char *cacheDir);
 
 #endif // STORYTELLER_THUMB_CACHE_H__

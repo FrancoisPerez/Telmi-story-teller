@@ -45,7 +45,12 @@ CXXFLAGS := $(CFLAGS)
 LDFLAGS := -L../../lib -L/usr/local/lib
 
 ifeq ($(PLATFORM),miyoomini)
+ifeq ($(DEBUG),1)
 CFLAGS := $(CFLAGS) -marm -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -march=armv7ve -Wl,-rpath=$(LIB)
+else
+CFLAGS := $(CFLAGS) -O2 -ftree-vectorize -ffunction-sections -fdata-sections -marm -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -march=armv7ve -Wl,-rpath=$(LIB)
+LDFLAGS := $(LDFLAGS) -Wl,--gc-sections
+endif
 
 ifdef INCLUDE_SHMVAR
 LDFLAGS := $(LDFLAGS) -lshmvar

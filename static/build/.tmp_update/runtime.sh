@@ -58,7 +58,7 @@ main() {
     # while scanning Stories/ in parallel (bootScreen binary still handles End/lowBat).
 
     # Init
-    rm /tmp/.offOrder 2> /dev/null
+    rm -f /tmp/.offOrder /tmp/.offOrder_done 2> /dev/null
     HOME=/mnt/SDCARD/Stories/
 
     mkdir -m 777 -p /mnt/SDCARD/Saves
@@ -143,8 +143,10 @@ launch_storyteller() {
 
 check_off_order() {
     if [ -f /tmp/.offOrder ]; then
-        bootScreen "$1" &
-        sleep 1 # Allow the bootScreen to be displayed
+        if [ ! -f /tmp/.offOrder_done ]; then
+            bootScreen "$1" &
+            sleep 1 # Allow the bootScreen to be displayed
+        fi
         shutdown
     fi
 }
@@ -173,7 +175,7 @@ init_system() {
     echo 1 > /sys/class/pwm/pwmchip0/pwm0/enable
 
     get_screen_resolution
-    disable_wifi
+    disable_wifi &
 }
 
 disable_wifi() {
@@ -192,7 +194,9 @@ load_settings() {
     system_settings="/mnt/SDCARD/.tmp_update/res/miyoo${DEVICE_ID}_system.json"
     # echo $system_settings > "/mnt/SDCARD/.tmp_update/logs/runtime.log"
     if [ -f "$system_settings" ]; then
-        cp -f "$system_settings" /mnt/SDCARD/system.json
+        if [ ! -f /mnt/SDCARD/system.json ] || ! cmp -s "$system_settings" /mnt/SDCARD/system.json; then
+            cp -f "$system_settings" /mnt/SDCARD/system.json
+        fi
     fi
 
     # link /appconfigs/system.json to SD card
@@ -247,9 +251,6 @@ update_time() {
         currentTime=$(cat $timepath)
     fi
     date +%s -s @$currentTime
-
-    # Ensure that all play activities are closed
-    playActivity stop_all
 
     #Add 4 hours to the current time
     hours=4

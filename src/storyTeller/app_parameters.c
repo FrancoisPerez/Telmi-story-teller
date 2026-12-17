@@ -31,6 +31,8 @@ static int app_parameters_storyResumeRewindSeconds = 5;
 static int app_parameters_lowBatteryShutdownPercent = 3;
 static bool app_parameters_hapticFeedback = true;
 static bool app_parameters_audioLoudnessBoost = false;
+static bool app_parameters_audioAutoLevel = true;
+static bool app_parameters_nightModeWarmAudio = true;
 static bool app_parameters_nightModeRememberPlaylist = false;
 static bool app_parameters_uiAnimations = true;
 
@@ -63,6 +65,8 @@ void parameters_resetDefaults(void) {
     app_parameters_lowBatteryShutdownPercent = 3;
     app_parameters_hapticFeedback = true;
     app_parameters_audioLoudnessBoost = false;
+    app_parameters_audioAutoLevel = true;
+    app_parameters_nightModeWarmAudio = true;
     app_parameters_nightModeRememberPlaylist = false;
     app_parameters_uiAnimations = true;
 }
@@ -146,6 +150,8 @@ int parameters_getStoryResumeRewindSeconds(void) { return app_parameters_storyRe
 int parameters_getLowBatteryShutdownPercent(void) { return app_parameters_lowBatteryShutdownPercent; }
 bool parameters_getHapticFeedback(void) { return app_parameters_hapticFeedback; }
 bool parameters_getAudioLoudnessBoost(void) { return app_parameters_audioLoudnessBoost; }
+bool parameters_getAudioAutoLevel(void) { return app_parameters_audioAutoLevel; }
+bool parameters_getNightModeWarmAudio(void) { return app_parameters_nightModeWarmAudio; }
 bool parameters_getNightModeRememberPlaylist(void) { return app_parameters_nightModeRememberPlaylist; }
 bool parameters_getUiAnimations(void) { return app_parameters_uiAnimations; }
 
@@ -197,6 +203,8 @@ void parameters_initFromPath(const char *path) {
 
         parameters_readBool(parameters, "hapticFeedback", &app_parameters_hapticFeedback);
         parameters_readBool(parameters, "audioLoudnessBoost", &app_parameters_audioLoudnessBoost);
+        parameters_readBool(parameters, "audioAutoLevel", &app_parameters_audioAutoLevel);
+        parameters_readBool(parameters, "nightModeWarmAudio", &app_parameters_nightModeWarmAudio);
         parameters_readBool(parameters, "nightModeRememberPlaylist", &app_parameters_nightModeRememberPlaylist);
         parameters_readBool(parameters, "uiAnimations", &app_parameters_uiAnimations);
         cJSON_Delete(parameters);

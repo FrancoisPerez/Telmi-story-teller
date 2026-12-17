@@ -1,16 +1,23 @@
 #include "thumb_cache.h"
 #include "crypt_helpers.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #include "utils/file.h"
 
 #define THUMB_CACHE_MAGIC 0x424D4854u // "THMB"
-#define THUMB_CACHE_VERSION 1u
+#define THUMB_CACHE_VERSION 2u        // v2 appends source path for orphan auto-pruning
 #define THUMB_CACHE_MAX_DIM 1024
+#define THUMB_CACHE_MAX_PATH_LEN 640u
 
 typedef struct {
     uint32_t magic;
@@ -20,7 +27,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t pixfmt;
-    uint32_t reserved;
+    uint32_t srcPathLen; // v2: length of trailing source path bytes (excluding NUL)
 } ThumbDiskHeader;
 
 void thumb_image_free(ThumbImage *img) {
@@ -91,7 +98,19 @@ bool thumb_isOpaqueArgb(const uint32_t *pixels, int width, int height) {
 }
 
 void thumb_argbToRgb565(const uint32_t *src, uint16_t *dst, int count) {
-    for (int i = 0; i < count; ++i) {
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    // Little-endian ARGB8888 bytes in memory: [B, G, R, A]
+    for (; i + 8 <= count; i += 8) {
+        uint8x8x4_t bgra = vld4_u8((const uint8_t *) (src + i));
+        uint16x8_t r5 = vshlq_n_u16(vmovl_u8(vshr_n_u8(bgra.val[2], 3)), 11);
+        uint16x8_t g6 = vshlq_n_u16(vmovl_u8(vshr_n_u8(bgra.val[1], 2)), 5);
+        uint16x8_t b5 = vmovl_u8(vshr_n_u8(bgra.val[0], 3));
+        uint16x8_t packed = vorrq_u16(vorrq_u16(r5, g6), b5);
+        vst1q_u16(dst + i, packed);
+    }
+#endif
+    for (; i < count; ++i) {
         uint32_t p = src[i];
         uint16_t r = (uint16_t) (((p >> 16) & 0xFFu) >> 3);
         uint16_t g = (uint16_t) (((p >> 8) & 0xFFu) >> 2);
@@ -106,6 +125,36 @@ static void thumb_buildCachePath(const char *cacheDir, const char *srcPath, int 
     char md5[33];
     md5_string(key, md5);
     snprintf(out, outSize, "%s/%s%s", cacheDir, md5, suffix);
+}
+
+static unsigned int thumbTmpSeq = 0u;
+
+bool thumb_cache_hasValid(const char *cacheDir, const char *srcPath, int reqWidth) {
+    if (cacheDir == NULL || srcPath == NULL || reqWidth <= 0) {
+        return false;
+    }
+    struct stat st;
+    if (stat(srcPath, &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    char path[512];
+    thumb_buildCachePath(cacheDir, srcPath, reqWidth, ".raw", path, sizeof(path));
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    ThumbDiskHeader hdr;
+    bool valid = (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
+                  hdr.magic == THUMB_CACHE_MAGIC &&
+                  hdr.version == THUMB_CACHE_VERSION &&
+                  hdr.srcSize == (uint64_t) st.st_size &&
+                  hdr.srcMtime == (int64_t) st.st_mtime &&
+                  hdr.width > 0 && hdr.width <= THUMB_CACHE_MAX_DIM &&
+                  hdr.height > 0 && hdr.height <= THUMB_CACHE_MAX_DIM &&
+                  (hdr.pixfmt == THUMB_FMT_RGB565 || hdr.pixfmt == THUMB_FMT_ARGB8888) &&
+                  hdr.srcPathLen <= THUMB_CACHE_MAX_PATH_LEN);
+    fclose(fp);
+    return valid;
 }
 
 bool thumb_cache_load(const char *cacheDir, const char *srcPath, int reqWidth, ThumbImage *outImg) {
@@ -134,7 +183,8 @@ bool thumb_cache_load(const char *cacheDir, const char *srcPath, int reqWidth, T
         hdr.srcMtime != (int64_t) st.st_mtime ||
         hdr.width == 0 || hdr.width > THUMB_CACHE_MAX_DIM ||
         hdr.height == 0 || hdr.height > THUMB_CACHE_MAX_DIM ||
-        (hdr.pixfmt != THUMB_FMT_RGB565 && hdr.pixfmt != THUMB_FMT_ARGB8888)) {
+        (hdr.pixfmt != THUMB_FMT_RGB565 && hdr.pixfmt != THUMB_FMT_ARGB8888) ||
+        hdr.srcPathLen > THUMB_CACHE_MAX_PATH_LEN) {
         fclose(fp);
         return false;
     }
@@ -174,6 +224,11 @@ bool thumb_cache_saveArgb(const char *cacheDir, const char *srcPath, int reqWidt
 
     mkdirs(cacheDir);
 
+    size_t pathLen = strlen(srcPath);
+    if (pathLen > THUMB_CACHE_MAX_PATH_LEN) {
+        pathLen = THUMB_CACHE_MAX_PATH_LEN;
+    }
+
     bool opaque = thumb_isOpaqueArgb(argbPixels, width, height);
     ThumbDiskHeader hdr;
     hdr.magic = THUMB_CACHE_MAGIC;
@@ -183,12 +238,15 @@ bool thumb_cache_saveArgb(const char *cacheDir, const char *srcPath, int reqWidt
     hdr.width = (uint32_t) width;
     hdr.height = (uint32_t) height;
     hdr.pixfmt = opaque ? THUMB_FMT_RGB565 : THUMB_FMT_ARGB8888;
-    hdr.reserved = 0;
+    hdr.srcPathLen = (uint32_t) pathLen;
 
     char finalPath[512];
-    char tmpPath[512];
+    char tmpPath[544];
+    char tmpSuffix[32];
+    unsigned int seq = __sync_add_and_fetch(&thumbTmpSeq, 1u);
+    snprintf(tmpSuffix, sizeof(tmpSuffix), ".%u.tmp", seq);
     thumb_buildCachePath(cacheDir, srcPath, reqWidth, ".raw", finalPath, sizeof(finalPath));
-    thumb_buildCachePath(cacheDir, srcPath, reqWidth, ".tmp", tmpPath, sizeof(tmpPath));
+    thumb_buildCachePath(cacheDir, srcPath, reqWidth, tmpSuffix, tmpPath, sizeof(tmpPath));
 
     FILE *fp = fopen(tmpPath, "wb");
     if (fp == NULL) {
@@ -211,6 +269,9 @@ bool thumb_cache_saveArgb(const char *cacheDir, const char *srcPath, int reqWidt
             ok = (fwrite(argbPixels, sizeof(uint32_t), (size_t) pixelCount, fp) == (size_t) pixelCount);
         }
     }
+    if (ok && pathLen > 0) {
+        ok = (fwrite(srcPath, 1, pathLen, fp) == pathLen);
+    }
 
     if (fclose(fp) != 0 || !ok) {
         remove(tmpPath);
@@ -221,4 +282,71 @@ bool thumb_cache_saveArgb(const char *cacheDir, const char *srcPath, int reqWidt
         return false;
     }
     return true;
+}
+
+int thumb_cache_pruneOrphans(const char *cacheDir) {
+    if (cacheDir == NULL || cacheDir[0] == '\0') {
+        return 0;
+    }
+    DIR *d = opendir(cacheDir);
+    if (d == NULL) {
+        return 0;
+    }
+
+    int pruned = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        size_t nlen = strlen(ent->d_name);
+        bool isRaw = (nlen > 4 && strcmp(ent->d_name + nlen - 4, ".raw") == 0);
+        bool isTmp = (nlen > 4 && strcmp(ent->d_name + nlen - 4, ".tmp") == 0);
+        if (!isRaw && !isTmp) continue;
+
+        char filePath[640];
+        snprintf(filePath, sizeof(filePath), "%s/%s", cacheDir, ent->d_name);
+        if (isTmp) {
+            remove(filePath);
+            pruned++;
+            continue;
+        }
+
+        bool shouldRemove = false;
+        FILE *fp = fopen(filePath, "rb");
+        if (fp == NULL) continue;
+
+        ThumbDiskHeader hdr;
+        if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
+            hdr.magic != THUMB_CACHE_MAGIC ||
+            hdr.version != THUMB_CACHE_VERSION ||
+            hdr.width == 0 || hdr.width > THUMB_CACHE_MAX_DIM ||
+            hdr.height == 0 || hdr.height > THUMB_CACHE_MAX_DIM ||
+            (hdr.pixfmt != THUMB_FMT_RGB565 && hdr.pixfmt != THUMB_FMT_ARGB8888) ||
+            hdr.srcPathLen == 0 || hdr.srcPathLen > THUMB_CACHE_MAX_PATH_LEN) {
+            shouldRemove = true;
+        } else {
+            size_t bpp = (hdr.pixfmt == THUMB_FMT_RGB565) ? 2u : 4u;
+            long pixBytes = (long) ((size_t) hdr.width * (size_t) hdr.height * bpp);
+            if (fseek(fp, pixBytes, SEEK_CUR) != 0) {
+                shouldRemove = true;
+            } else {
+                char srcPath[THUMB_CACHE_MAX_PATH_LEN + 1];
+                if (fread(srcPath, 1, hdr.srcPathLen, fp) != hdr.srcPathLen) {
+                    shouldRemove = true;
+                } else {
+                    srcPath[hdr.srcPathLen] = '\0';
+                    if (access(srcPath, F_OK) != 0) {
+                        shouldRemove = true;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+
+        if (shouldRemove) {
+            remove(filePath);
+            pruned++;
+        }
+    }
+    closedir(d);
+    return pruned;
 }

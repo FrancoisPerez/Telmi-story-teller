@@ -13,6 +13,11 @@
 #define UI_SPRING_OMEGA_LIFT  24.0f
 #define UI_SPRING_OMEGA_HUD   28.0f
 #define UI_SPRING_OMEGA_FILL  32.0f
+#define UI_SPRING_OMEGA_AURA  15.0f
+
+#define UI_AURA_DEFAULT_R 255.0f
+#define UI_AURA_DEFAULT_G 210.0f
+#define UI_AURA_DEFAULT_B 80.0f
 
 #define UI_BOUNCE_DURATION_MS   220u
 #define UI_BOUNCE_AMPLITUDE     18.0f
@@ -157,9 +162,15 @@ void ui_anim_init(UiAnimState *state, bool enabled) {
     ui_spring_init(&state->hud.barSlide, 0.0f, UI_SPRING_OMEGA_HUD);
     ui_spring_init(&state->hud.barFill, 0.0f, UI_SPRING_OMEGA_FILL);
     ui_spring_init(&state->hud.lockSlide, 0.0f, UI_SPRING_OMEGA_HUD);
-    state->ambient.eqBars[0] = 0.35f;
-    state->ambient.eqBars[1] = 0.70f;
-    state->ambient.eqBars[2] = 0.45f;
+    ui_spring_init(&state->ambient.auraR, UI_AURA_DEFAULT_R, UI_SPRING_OMEGA_AURA);
+    ui_spring_init(&state->ambient.auraG, UI_AURA_DEFAULT_G, UI_SPRING_OMEGA_AURA);
+    ui_spring_init(&state->ambient.auraB, UI_AURA_DEFAULT_B, UI_SPRING_OMEGA_AURA);
+    state->ambient.eqBars[0] = 0.20f;
+    state->ambient.eqBars[1] = 0.25f;
+    state->ambient.eqBars[2] = 0.20f;
+    state->ambient.eqLiveTargets[0] = 0.20f;
+    state->ambient.eqLiveTargets[1] = 0.25f;
+    state->ambient.eqLiveTargets[2] = 0.20f;
 }
 
 void ui_anim_setEnabled(UiAnimState *state, bool enabled) {
@@ -184,6 +195,9 @@ void ui_anim_setEnabled(UiAnimState *state, bool enabled) {
         ui_spring_setTarget(&state->hud.barSlide, state->hud.barSlide.target, true);
         ui_spring_setTarget(&state->hud.barFill, state->hud.barFill.target, true);
         ui_spring_setTarget(&state->hud.lockSlide, state->hud.lockSlide.target, true);
+        ui_spring_setTarget(&state->ambient.auraR, state->ambient.auraR.target, true);
+        ui_spring_setTarget(&state->ambient.auraG, state->ambient.auraG.target, true);
+        ui_spring_setTarget(&state->ambient.auraB, state->ambient.auraB.target, true);
     }
 }
 
@@ -394,11 +408,174 @@ void ui_anim_touchActivity(UiAnimState *state, uint32_t nowMs) {
     }
 }
 
+void ui_anim_setAuraColor(UiAnimState *state, uint8_t r, uint8_t g, uint8_t b, uint32_t nowMs) {
+    if (state == NULL) return;
+    bool wasActive = ui_anim_isActive(state);
+    bool immediate = !state->enabled;
+    ui_spring_setTarget(&state->ambient.auraR, (float) r, immediate);
+    ui_spring_setTarget(&state->ambient.auraG, (float) g, immediate);
+    ui_spring_setTarget(&state->ambient.auraB, (float) b, immediate);
+    if (!wasActive && !immediate &&
+        (state->ambient.auraR.active || state->ambient.auraG.active || state->ambient.auraB.active)) {
+        state->lastTickMs = nowMs;
+    }
+}
+
+void ui_anim_extractAccentColor(const uint32_t *pixels, int w, int h, int pitchPixels,
+                                uint32_t rShift, uint32_t gShift, uint32_t bShift,
+                                uint8_t *outR, uint8_t *outG, uint8_t *outB) {
+    if (outR) *outR = (uint8_t) UI_AURA_DEFAULT_R;
+    if (outG) *outG = (uint8_t) UI_AURA_DEFAULT_G;
+    if (outB) *outB = (uint8_t) UI_AURA_DEFAULT_B;
+    if (pixels == NULL || w <= 0 || h <= 0 || pitchPixels < w) {
+        return;
+    }
+
+    // 12-bucket hue histogram (30 deg each) picks the single dominant vibrant jewel tone
+    // without averaging opposing colors into muddy brown.
+    float bucketWeight[12] = {0};
+    float bucketR[12] = {0};
+    float bucketG[12] = {0};
+    float bucketB[12] = {0};
+
+    int marginX = w / 8;
+    int marginY = h / 8;
+    int xStart = marginX;
+    int xEnd = w - marginX;
+    int yStart = marginY;
+    int yEnd = h - marginY;
+    if (xEnd <= xStart) { xStart = 0; xEnd = w; }
+    if (yEnd <= yStart) { yStart = 0; yEnd = h; }
+
+    int stepX = (xEnd - xStart) > 48 ? 4 : 1;
+    int stepY = (yEnd - yStart) > 48 ? 4 : 1;
+
+    for (int y = yStart; y < yEnd; y += stepY) {
+        const uint32_t *row = pixels + (size_t) y * (size_t) pitchPixels;
+        for (int x = xStart; x < xEnd; x += stepX) {
+            uint32_t px = row[x];
+            float rf = (float) ((px >> rShift) & 0xFFu) / 255.0f;
+            float gf = (float) ((px >> gShift) & 0xFFu) / 255.0f;
+            float bf = (float) ((px >> bShift) & 0xFFu) / 255.0f;
+
+            float maxC = rf;
+            if (gf > maxC) maxC = gf;
+            if (bf > maxC) maxC = bf;
+            float minC = rf;
+            if (gf < minC) minC = gf;
+            if (bf < minC) minC = bf;
+
+            float delta = maxC - minC;
+            // Skip near-black, pure white, or low-saturation greys/backgrounds
+            if (maxC < 0.18f || minC > 0.88f || delta < 0.08f) {
+                continue;
+            }
+            float sat = delta / maxC;
+            if (sat < 0.22f) {
+                continue;
+            }
+
+            float hue = 0.0f;
+            if (maxC == rf) {
+                hue = (gf - bf) / delta;
+                if (hue < 0.0f) hue += 6.0f;
+            } else if (maxC == gf) {
+                hue = 2.0f + (bf - rf) / delta;
+            } else {
+                hue = 4.0f + (rf - gf) / delta;
+            }
+            int bucket = (int) (hue * 2.0f);
+            if (bucket < 0) bucket = 0;
+            if (bucket >= 12) bucket = 11;
+
+            float weight = sat * sat * (0.4f + 0.6f * maxC);
+            bucketWeight[bucket] += weight;
+            bucketR[bucket] += rf * weight;
+            bucketG[bucket] += gf * weight;
+            bucketB[bucket] += bf * weight;
+        }
+    }
+
+    int best = -1;
+    float bestWeight = 1.2f; // Minimum threshold so B&W / monochrome covers keep cozy Telmi Gold
+    for (int i = 0; i < 12; ++i) {
+        if (bucketWeight[i] > bestWeight) {
+            bestWeight = bucketWeight[i];
+            best = i;
+        }
+    }
+    if (best < 0) {
+        return;
+    }
+
+    float r = bucketR[best] / bestWeight;
+    float g = bucketG[best] / bestWeight;
+    float b = bucketB[best] / bestWeight;
+
+    // Convert winning RGB to HSV and gently lift into a luminous storybook jewel glow
+    // that reads warmly against TelmiOS's deep dark-purple (#25103A) background.
+    float maxC = r;
+    if (g > maxC) maxC = g;
+    if (b > maxC) maxC = b;
+    float minC = r;
+    if (g < minC) minC = g;
+    if (b < minC) minC = b;
+    float delta = maxC - minC;
+    if (delta < 0.001f || maxC < 0.001f) {
+        return;
+    }
+
+    float h6 = 0.0f;
+    if (maxC == r) {
+        h6 = (g - b) / delta;
+        if (h6 < 0.0f) h6 += 6.0f;
+    } else if (maxC == g) {
+        h6 = 2.0f + (b - r) / delta;
+    } else {
+        h6 = 4.0f + (r - g) / delta;
+    }
+    float s = ui_clampf(delta / maxC, 0.58f, 0.90f);
+    float v = ui_clampf(maxC, 0.84f, 1.00f);
+
+    int sector = (int) floorf(h6) % 6;
+    if (sector < 0) sector += 6;
+    float f = h6 - floorf(h6);
+    float p = v * (1.0f - s);
+    float q = v * (1.0f - s * f);
+    float t = v * (1.0f - s * (1.0f - f));
+
+    float or_ = v, og_ = t, ob_ = p;
+    switch (sector) {
+        case 0: or_ = v; og_ = t; ob_ = p; break;
+        case 1: or_ = q; og_ = v; ob_ = p; break;
+        case 2: or_ = p; og_ = v; ob_ = t; break;
+        case 3: or_ = p; og_ = q; ob_ = v; break;
+        case 4: or_ = t; og_ = p; ob_ = v; break;
+        default: or_ = v; og_ = p; ob_ = q; break;
+    }
+
+    if (outR) *outR = (uint8_t) ui_clampf(or_ * 255.0f, 0.0f, 255.0f);
+    if (outG) *outG = (uint8_t) ui_clampf(og_ * 255.0f, 0.0f, 255.0f);
+    if (outB) *outB = (uint8_t) ui_clampf(ob_ * 255.0f, 0.0f, 255.0f);
+}
+
 void ui_anim_setAmbientEq(UiAnimState *state, bool enabled, uint32_t nowMs) {
     if (state == NULL) return;
     state->ambient.eqEnabled = enabled && state->enabled;
     if (state->ambient.eqEnabled) {
         state->ambient.lastAmbientTickMs = nowMs;
+    } else {
+        state->ambient.eqUseLive = false;
+    }
+}
+
+void ui_anim_setLiveEqBars(UiAnimState *state, const float bars[3], bool hasLiveAudio) {
+    if (state == NULL) return;
+    state->ambient.eqUseLive = hasLiveAudio && (bars != NULL);
+    if (state->ambient.eqUseLive) {
+        for (int i = 0; i < 3; ++i) {
+            state->ambient.eqLiveTargets[i] = ui_clampf(bars[i], 0.14f, 1.0f);
+        }
     }
 }
 
@@ -498,6 +675,10 @@ bool ui_anim_tick(UiAnimState *state, uint32_t nowMs) {
         changed = true;
     }
 
+    if (ui_spring_step(&state->ambient.auraR, dtSec, 0.8f, 1.5f)) changed = true;
+    if (ui_spring_step(&state->ambient.auraG, dtSec, 0.8f, 1.5f)) changed = true;
+    if (ui_spring_step(&state->ambient.auraB, dtSec, 0.8f, 1.5f)) changed = true;
+
     if (state->toast.active) {
         uint32_t elapsed = (nowMs >= state->toast.startMs) ? (nowMs - state->toast.startMs) : 0u;
         uint32_t total = UI_TOAST_SLIDE_MS + state->toast.holdMs + UI_TOAST_SLIDE_MS;
@@ -549,10 +730,18 @@ bool ui_anim_tick(UiAnimState *state, uint32_t nowMs) {
                 changed = true;
             }
             if (state->ambient.eqEnabled) {
-                float t = (float) nowMs / 1000.0f;
-                state->ambient.eqBars[0] = 0.25f + 0.70f * (0.5f + 0.5f * sinf(t * 7.2f));
-                state->ambient.eqBars[1] = 0.30f + 0.68f * (0.5f + 0.5f * sinf(t * 9.6f + 1.4f));
-                state->ambient.eqBars[2] = 0.22f + 0.72f * (0.5f + 0.5f * sinf(t * 6.1f + 2.8f));
+                if (state->ambient.eqUseLive) {
+                    for (int i = 0; i < 3; ++i) {
+                        float tgt = state->ambient.eqLiveTargets[i];
+                        float alpha = (tgt > state->ambient.eqBars[i]) ? 0.58f : 0.30f;
+                        state->ambient.eqBars[i] += alpha * (tgt - state->ambient.eqBars[i]);
+                    }
+                } else {
+                    float t = (float) nowMs / 1000.0f;
+                    state->ambient.eqBars[0] = 0.25f + 0.70f * (0.5f + 0.5f * sinf(t * 7.2f));
+                    state->ambient.eqBars[1] = 0.30f + 0.68f * (0.5f + 0.5f * sinf(t * 9.6f + 1.4f));
+                    state->ambient.eqBars[2] = 0.22f + 0.72f * (0.5f + 0.5f * sinf(t * 6.1f + 2.8f));
+                }
                 changed = true;
             }
         }
@@ -573,7 +762,9 @@ bool ui_anim_isActive(const UiAnimState *state) {
            state->hud.lockSlide.active ||
            state->hud.lockWiggle.active ||
            state->toast.active ||
-           state->starPop.active;
+           state->starPop.active ||
+           (state->ambient.glowEnabled &&
+            (state->ambient.auraR.active || state->ambient.auraG.active || state->ambient.auraB.active));
 }
 
 bool ui_anim_isAmbientActive(const UiAnimState *state) {

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "./file.h"
 #include "cjson/cJSON.h"
@@ -93,15 +94,28 @@ static inline void json_save(cJSON *object, char *file_path) {
         return;
 
     char *output = cJSON_Print(object);
+    if (output == NULL)
+        return;
 
-    FILE *fp = NULL;
-    if ((fp = fopen(file_path, "w+")) != NULL) {
-        fwrite(output, strlen(output), 1, fp);
-        fclose(fp);
+    char tmp_path[700];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", file_path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (fp != NULL) {
+        size_t len = strlen(output);
+        bool ok = (len == 0 || fwrite(output, 1, len, fp) == len) && (fflush(fp) == 0);
+        if (ok) {
+            int fd = fileno(fp);
+            if (fd >= 0) {
+                (void) fsync(fd);
+            }
+        }
+        if (fclose(fp) != 0) ok = false;
+        if (!ok || rename(tmp_path, file_path) != 0) {
+            remove(tmp_path);
+        }
     }
 
-    if (output != NULL)
-        cJSON_free(output);
+    cJSON_free(output);
 }
 
 #endif // JSON_H__

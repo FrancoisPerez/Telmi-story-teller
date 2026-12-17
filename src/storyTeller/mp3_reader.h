@@ -20,6 +20,10 @@ bool audio_isSleepFadeCompleted(void);
 void audio_cancelSleepFade(void);
 
 void audio_setLoudnessBoost(bool enabled);
+void audio_setAutoLevel(bool enabled);
+void audio_setWarmEq(bool enabled);
+bool audio_getLiveEqBars(float out[3]);
+void audio_startShutdownFade(int durationMs);
 void audio_syncPowerState(void);
 
 void audio_free_music(void);

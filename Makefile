@@ -147,6 +147,7 @@ test-unit:
 		-I$(SRC_DIR)/storyTeller -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \
 		$(TEST_SRC_DIR)/unit/test_storyteller_modules.c \
 		$(SRC_DIR)/storyTeller/hal_paths.c \
+		$(SRC_DIR)/storyTeller/atomic_file.c \
 		$(SRC_DIR)/storyTeller/time_util.c \
 		$(SRC_DIR)/storyTeller/audio_dsp.c \
 		$(SRC_DIR)/storyTeller/thumb_cache.c \

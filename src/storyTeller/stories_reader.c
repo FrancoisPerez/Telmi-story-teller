@@ -1,11 +1,13 @@
 #include "stories_reader.h"
 #include "app_parameters.h"
 #include "app_state.h"
+#include "atomic_file.h"
 #include "hal_hw.h"
 #include "hal_paths.h"
 #include "mp3_reader.h"
 #include "nodes_index.h"
 #include "sdl_helper.h"
+#include "thumb_cache.h"
 #include "time_util.h"
 
 #include <dirent.h>
@@ -13,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "SDL2/SDL_image.h"
 #include "utils/file.h"
 #include "utils/json.h"
 #include "utils/str.h"
@@ -76,6 +80,21 @@ static pthread_t preloadThread;
 static bool preloadStarted = false;
 static bool preloadJoined = false;
 static bool libraryIndexed = false;
+static char preloadCacheDir[512] = "";
+
+// Background Page N+1 thumbnail pre-warming worker (pure disk cache, zero SDL renderer access)
+static pthread_t prewarmThread;
+static pthread_mutex_t prewarmMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t prewarmCond = PTHREAD_COND_INITIALIZER;
+static bool prewarmStarted = false;
+static bool prewarmQuit = false;
+static bool prewarmHasJob = false;
+static unsigned int prewarmGen = 0u;
+static int prewarmCount = 0;
+static int prewarmTargetWidth = 171;
+static char prewarmPaths[9][640];
+static char prewarmCacheDir[512] = "";
+static int lastPrewarmedNextPage = -1;
 
 // 180ms debounced title.mp3 preview
 static bool titlePreviewPending = false;
@@ -121,6 +140,7 @@ static void stories_title_internal(bool immediateAudio);
 static void stories_title(void);
 static void stories_load(void);
 static void stories_ok_internal(void);
+static void stories_prewarmPage(int page, int totalPages);
 
 // --- Path helpers ---
 
@@ -371,12 +391,27 @@ static void stories_saveFavorites(void) {
     if (storiesCount == 0 || storiesFavoriteList == NULL || storiesList == NULL) return;
     char path[512];
     path_favoritesFile(path, sizeof(path));
-    FILE *fp = fopen(path, "w");
-    if (fp == NULL) return;
+
+    size_t totalLen = 0;
     for (int i = 0; i < storiesCount; ++i) {
-        if (storiesFavoriteList[i]) fprintf(fp, "%s\n", storiesList[i]);
+        if (storiesFavoriteList[i]) {
+            totalLen += strlen(storiesList[i]) + 1u;
+        }
     }
-    fclose(fp);
+    char *buf = (char *) malloc(totalLen + 1u);
+    if (buf == NULL) return;
+    size_t pos = 0;
+    for (int i = 0; i < storiesCount; ++i) {
+        if (storiesFavoriteList[i]) {
+            size_t len = strlen(storiesList[i]);
+            memcpy(buf + pos, storiesList[i], len);
+            pos += len;
+            buf[pos++] = '\n';
+        }
+    }
+    buf[pos] = '\0';
+    atomic_write_bytes(path, buf, pos);
+    free(buf);
 }
 
 static void stories_drawStarBadge(int bx, int by) {
@@ -537,12 +572,23 @@ static void stories_nightMode_saveRoutine(void) {
     if (count <= 0) return;
     char path[512];
     path_nightModeFile(path, sizeof(path));
-    FILE *fp = fopen(path, "w");
-    if (fp == NULL) return;
+
+    size_t totalLen = 0;
     for (int i = 0; i < count; ++i) {
-        fprintf(fp, "%s\n", storiesNightModePlaylist[i]);
+        totalLen += strlen(storiesNightModePlaylist[i]) + 1u;
     }
-    fclose(fp);
+    char *buf = (char *) malloc(totalLen + 1u);
+    if (buf == NULL) return;
+    size_t pos = 0;
+    for (int i = 0; i < count; ++i) {
+        size_t len = strlen(storiesNightModePlaylist[i]);
+        memcpy(buf + pos, storiesNightModePlaylist[i], len);
+        pos += len;
+        buf[pos++] = '\n';
+    }
+    buf[pos] = '\0';
+    atomic_write_bytes(path, buf, pos);
+    free(buf);
 }
 
 static void stories_nightMode_loadRoutine(void) {
@@ -570,6 +616,7 @@ static void stories_nightMode_reset(void) {
     session.showTimeline = false;
     storiesNightModeIndex = 0;
     parameters_setNightModeActive(false);
+    audio_setWarmEq(false);
     stories_sleepTimer_clear();
     applock_autoUnlockIfAuto();
     for (int i = 0; i < MAX_STORIES_NIGHT_MODE; ++i) {
@@ -607,6 +654,7 @@ static void stories_nightMode_play(void) {
 static void stories_nightMode_resume(void) {
     autosleep_lock();
     parameters_setNightModeActive(true);
+    audio_setWarmEq(parameters_getNightModeWarmAudio());
     app_volume_enforceCap();
     stories_sleepTimer_arm();
 
@@ -1197,6 +1245,11 @@ static void stories_title_tiles(void) {
     lastDisplayedTileIndex = storyIndex;
     lastDisplayedTilePage = page;
     video_applyToVideo();
+
+    // Silently pre-scale & disk-cache Page N+1 covers on background worker thread!
+    if (totalPages > 1) {
+        stories_prewarmPage((page + 1) % totalPages, totalPages);
+    }
 }
 
 static void stories_playCurrentTitleAudio(void) {
@@ -1854,8 +1907,7 @@ static void stories_indexLibrarySync(void) {
         if ((dir->d_type == DT_DIR || dir->d_type == DT_UNKNOWN) &&
             strcmp(dir->d_name, ".") != 0 && strcmp(dir->d_name, "..") != 0 && dir->d_name[0] != '.') {
             storiesList[i] = (char *) malloc(STR_DIRNAME);
-            strncpy(storiesList[i], dir->d_name, STR_DIRNAME - 1);
-            storiesList[i][STR_DIRNAME - 1] = '\0';
+            snprintf(storiesList[i], STR_DIRNAME, "%.*s", STR_DIRNAME - 1, dir->d_name);
             i++;
         }
     }
@@ -1884,9 +1936,114 @@ static void stories_indexLibrarySync(void) {
     libraryIndexed = true;
 }
 
+static void *stories_prewarmWorker(void *arg) {
+    (void) arg;
+    char localPaths[9][640];
+    char localCacheDir[512];
+    while (true) {
+        int localCount = 0;
+        int localW = 171;
+        unsigned int localGen = 0u;
+
+        pthread_mutex_lock(&prewarmMutex);
+        while (!prewarmHasJob && !prewarmQuit) {
+            pthread_cond_wait(&prewarmCond, &prewarmMutex);
+        }
+        if (prewarmQuit) {
+            pthread_mutex_unlock(&prewarmMutex);
+            break;
+        }
+        localCount = prewarmCount;
+        localW = prewarmTargetWidth;
+        localGen = prewarmGen;
+        snprintf(localCacheDir, sizeof(localCacheDir), "%s", prewarmCacheDir);
+        for (int i = 0; i < localCount; ++i) {
+            memcpy(localPaths[i], prewarmPaths[i], sizeof(localPaths[i]));
+            localPaths[i][sizeof(localPaths[i]) - 1] = '\0';
+        }
+        prewarmHasJob = false;
+        pthread_mutex_unlock(&prewarmMutex);
+
+        for (int i = 0; i < localCount; ++i) {
+            pthread_mutex_lock(&prewarmMutex);
+            bool abortJob = prewarmQuit || (prewarmGen != localGen);
+            pthread_mutex_unlock(&prewarmMutex);
+            if (abortJob) break;
+
+            if (thumb_cache_hasValid(localCacheDir, localPaths[i], localW)) {
+                continue;
+            }
+            SDL_Surface *img = IMG_Load(localPaths[i]);
+            if (img != NULL) {
+                if (img->w > localW && img->h > 0) {
+                    int dstH = (int) (((int64_t) img->h * (int64_t) localW + img->w / 2) / img->w);
+                    if (dstH >= 1 && dstH <= 1024 && img->h > dstH) {
+                        SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_ARGB8888, 0);
+                        if (rgba != NULL) {
+                            uint32_t *dstPix = (uint32_t *) malloc((size_t) localW * (size_t) dstH * sizeof(uint32_t));
+                            if (dstPix != NULL) {
+                                if (thumb_downscaleArgb((const uint32_t *) rgba->pixels, rgba->w, rgba->h,
+                                                        rgba->pitch / 4, localW, dstH, dstPix)) {
+                                    thumb_cache_saveArgb(localCacheDir, localPaths[i], localW, dstPix, localW, dstH);
+                                }
+                                free(dstPix);
+                            }
+                            SDL_FreeSurface(rgba);
+                        }
+                    }
+                }
+                SDL_FreeSurface(img);
+                usleep(3000); // Yield cleanly so 60fps foreground animations never stutter
+            }
+        }
+    }
+    return NULL;
+}
+
+static void stories_prewarmPage(int page, int totalPages) {
+    if (storiesCount <= 0 || storiesList == NULL || totalPages <= 1 || page == lastPrewarmedNextPage) {
+        return;
+    }
+    int baseIndex = page * 9;
+    if (baseIndex >= storiesCount) return;
+
+    char baseDir[512];
+    path_storiesDir(baseDir, sizeof(baseDir));
+    const char *cacheDir = video_getThumbCacheDir();
+
+    pthread_mutex_lock(&prewarmMutex);
+    if (prewarmQuit) {
+        pthread_mutex_unlock(&prewarmMutex);
+        return;
+    }
+    if (!prewarmStarted) {
+        prewarmStarted = (pthread_create(&prewarmThread, NULL, stories_prewarmWorker, NULL) == 0);
+        if (!prewarmStarted) {
+            pthread_mutex_unlock(&prewarmMutex);
+            return;
+        }
+    }
+    snprintf(prewarmCacheDir, sizeof(prewarmCacheDir), "%s", cacheDir);
+    prewarmTargetWidth = 171;
+    prewarmCount = 0;
+    for (int p = 0; p < 9 && (baseIndex + p) < storiesCount; ++p) {
+        snprintf(prewarmPaths[prewarmCount], sizeof(prewarmPaths[prewarmCount]),
+                 "%s%s/title.png", baseDir, storiesList[baseIndex + p]);
+        prewarmCount++;
+    }
+    prewarmGen++;
+    prewarmHasJob = (prewarmCount > 0);
+    lastPrewarmedNextPage = page;
+    pthread_cond_signal(&prewarmCond);
+    pthread_mutex_unlock(&prewarmMutex);
+}
+
 static void *stories_preloadWorker(void *arg) {
     (void) arg;
     stories_indexLibrarySync();
+    if (preloadCacheDir[0] != '\0') {
+        thumb_cache_pruneOrphans(preloadCacheDir);
+    }
     return NULL;
 }
 
@@ -1897,11 +2054,13 @@ void stories_preloadStart(void) {
     session.inventoryCountLength = -1;
     session.volumeBaseline = -1;
     nodes_index_init(&session.nodeIndex);
+    snprintf(preloadCacheDir, sizeof(preloadCacheDir), "%s", video_getThumbCacheDir());
 
     preloadStarted = true;
     if (pthread_create(&preloadThread, NULL, stories_preloadWorker, NULL) != 0) {
         preloadStarted = false;
         stories_indexLibrarySync();
+        thumb_cache_pruneOrphans(preloadCacheDir);
     }
 }
 
@@ -1912,6 +2071,20 @@ void stories_preloadWait(void) {
     }
     if (!libraryIndexed) {
         stories_indexLibrarySync();
+    }
+}
+
+void stories_shutdown(void) {
+    stories_preloadWait();
+    pthread_mutex_lock(&prewarmMutex);
+    prewarmQuit = true;
+    prewarmHasJob = false;
+    bool needJoin = prewarmStarted;
+    pthread_cond_broadcast(&prewarmCond);
+    pthread_mutex_unlock(&prewarmMutex);
+    if (needJoin) {
+        pthread_join(prewarmThread, NULL);
+        prewarmStarted = false;
     }
 }
 

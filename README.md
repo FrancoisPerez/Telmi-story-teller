@@ -31,16 +31,20 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 - **Screen-off deep powersave:** Automatically switches CPU governor to `powersave`, offlines `cpu1` (when supported), and disables backlight `pwm0/enable` while the display is off—restoring full speed on wake.
 - **Idle SDL audio pause & 8192-sample buffer:** Pauses the SDL audio device whenever idle/finished/paused (outside mutexes, deadlock-free) and halves playback DMA wakeups (`4096` → `8192`).
 - **No Wi-Fi or `batmon` drain:** Hard-disables `wpa_supplicant`/`wlan0`/`8188fu`/`8821cs` at boot, switches `batmon` to direct AXP I2C reads (eliminating 3,600 `popen` forks/hr) and 5s sleep intervals.
-- **Faster UI & boot:**
-  - **Single-process fast boot:** `storyTeller` renders `bootScreen.png` + version as Frame 0 while pre-scanning `Stories/` and `Saves/` on a background `pthread`, eliminating the redundant standalone `bootScreen "Boot"` SDL/EGL cycle (~1.5–2.5s faster cold boot).
-  - **Persistent disk thumbnail cache (`.cache/thumbs/`):** Stores pre-downscaled `171×128` RGB565 (~43 KB) / ARGB8888 raw thumbnails invalidated by source `size+mtime`, making repeat cold-boot page turns instantaneous (~20–30 ms, zero PNG decoding).
+- **Faster UI, rendering & boot:**
+  - **ARMv7 `-O2` + NEON SIMD + Dirty-Rect Rendering:** All Miyoo binaries compile with `-O2 -ftree-vectorize -ffunction-sections -fdata-sections -Wl,--gc-sections` (up from `-O0` upstream), ARM NEON SIMD accelerates alpha pixel blending (`video_fillHLineAlpha`) and RGB565 thumbnail packing (`thumb_argbToRgb565`) 8 pixels at a time, and HUD/equalizer/aura ticks upload only the changed dirty rectangle via `SDL_UpdateTexture` (~10× less bandwidth).
+  - **Single-process deferred fast boot:** `storyTeller` initializes only video + splash font to present Frame 0 `bootScreen.png` immediately, while loading the remaining 5 fonts, ALSA audio, `Stories/`/`Saves/` indexing, and orphan cache pruning in parallel, plus backgrounded Wi-Fi disable in `runtime.sh`.
+  - **Self-cleaning thumbnail cache + Background Page N+1 Pre-Warming:** `.cache/thumbs/` stores pre-downscaled `171×128` RGB565/ARGB8888 raw thumbnails with trailing source paths (v2) so removed stories are auto-pruned on boot, while a low-priority worker silently pre-warms Page `N+1` thumbnails for instant page turns.
   - **Same-page tile & Music backdrop caching:** Moving within a 9-tile page only repaints the active tile border + footer; Music Player 1s ticks only repaint the progress bar + clock instead of re-rasterizing 10 TTF strings.
   - **180ms debounced `title.mp3` preview + persistent `mpg123_handle`:** Instant D-pad scrolling across 150+ stories without blocking on audio opens.
   - **O(log N) indexed `nodes.json` lookup:** Replaces linear linked-list scans on stage/action transitions for large multi-episode packs.
   - **64-slot surface LRU cache** + pure-integer area-averaging downscaling.
 
 ### Audio & Playback Polish
-- **Smooth 150ms PCM fades** on play, pause, resume, and seek (no speaker clicks/pops) + instant shutdown pause.
+- **Smooth 150ms PCM fades** on play, pause, resume, seek, and shutdown (no speaker clicks/pops).
+- **Silence-gated Smart Auto-Leveling (`audioAutoLevel`, enabled by default):** Keeps quiet podcasts and louder stories at a consistent cozy volume without pumping background hiss during pauses, feeding cleanly into the C¹ soft limiter.
+- **Warm Night Mode Radio EQ (`nightModeWarmAudio`, enabled by default):** Gentle ~5.5 kHz 1-pole low-pass filter softens harsh sibilance at bedtime.
+- **Real-time Voice-Reactive Equalizer:** 3-band PCM energy meter drives the Play equalizer bars directly from the narrator's voice.
 - **Per-story volume offsets** saved automatically in `Saves/Stories/.volumes/` (baseline restored on exit).
 - **Night Mode & Headphone volume caps** (`audioVolumeMaxNightMode`, `audioVolumeMaxHeadphones`, 100% offline—no RTC required).
 - **Sleep timers with smooth PCM fade-out** (`storySleepTimerMinutes`, `musicSleepTimerMinutes`, `sleepFadeSeconds`, `sleepTimerFinishEpisode`) + subtle `ZZZ Xm` countdown badge on the timeline + cancel on any unlocked keypress.
@@ -51,10 +55,10 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 
 ### Library, Navigation & Child-Friendliness
 - **60fps Cozy Storybook Motion System (`uiAnimations`, enabled by default):**
-  - **Board-Book Shelf:** 10px rounded cover cards with soft drop shadows (baked into the page cache = 0ms/frame), Apple TV-style ~5% focus card lift with luminous breathing glow (auto-settles to 0fps after 6s idle), iOS windowed page dots (`· • ● • ·`), and clean `...` title truncation.
+  - **Board-Book Shelf & Dynamic Cover Aura:** 10px rounded cover cards with soft drop shadows (baked into the page cache = 0ms/frame), Apple TV-style ~5% focus card lift, high-contrast Telmi Gold inner border paired with a cover-sampled jewel-tone breathing outer aura that cross-fades between books (auto-settles to 0fps after 6s idle), iOS windowed page dots (`· • ● • ·`), and clean `...` title truncation.
   - **Spatial Transitions:** Boot-splash cross-fade, critically-damped iOS push/pop slides (25% outgoing parallax & soft dim), horizontal page/choice slides, vertical track slides matching Music Player's vertical list, and **iPadOS Book-Zoom** opening/closing stories & music albums with rounded-to-full corner morphing.
-  - **Icon-First Feedback:** Circular golden progress rings during 3s `Menu` (Child Lock) and 1s `START`/`SELECT` (Clear Bookmark) holds, translucent top-center floating pills for category jumps & `±10s/30s/60s` adaptive seek, animated gold ★ pop on Favorite, playful 480ms **"Surprise Me!"** 4-cover card shuffle, and subtle 3-bar equalizer next to Play while screen is awake.
-  - **Cozy Bedtime & Power:** 350ms gentle fade-to-black before backlight sleep, smooth HUD bars with cap nudge & Child Lock wiggle, and zero idle battery penalty (60Hz VSync only during active transitions, ~20fps low-power ambient, 0fps when idle or dark).
+  - **Icon-First Feedback:** Circular golden progress rings during 3s `Menu` (Child Lock) and 1s `START`/`SELECT` (Clear Bookmark) holds, translucent top-center floating pills for category jumps & `±10s/30s/60s` adaptive seek, animated gold ★ pop on Favorite, playful 480ms **"Surprise Me!"** 4-cover card shuffle, and voice-reactive 3-bar equalizer next to Play while screen is awake.
+  - **Silky Goodnight Shutdown & Cozy Bedtime:** 350ms gentle fade-to-black before backlight sleep, smooth 300ms cross-fade into `Screen_Off.png` + audio fade-out + fade-to-black on Power hold (staying 100% dark & silent on bedtime auto-sleep), smooth HUD bars with cap nudge & Child Lock wiggle, and zero idle battery penalty.
 - **Fast browsing:** `L1`/`R1` jumps categories (Stories) or albums (Music); `L2`/`R2` jumps full 9-tile pages.
 - **Favorites & Quick-Jumps (Story browser):**
   - `Menu + A` — Toggle ★ Favorite (persisted in `Saves/Stories/.favorites`, gold star badge on cover)
@@ -66,6 +70,7 @@ Every hardware-specific feature is runtime-guarded by `DEVICE_ID` and sysfs avai
 - **Auto-open & silent auto-lock:** Opt-in `autoOpenStories` on fresh boot + `autoLockDuringPlayback` (silently locks during screen-off playback, auto-unlocks on menu return without overriding manual locks).
 
 ### Reliability & Bug Fixes
+- **Kid-proof atomic saves:** All `Saves/` writes (`.session`, `.favorites`, `.last`, `.volumes/*`, `.music_state`, `.nightmode_playlist`, story saves) and `json_save()` use write-to-`.tmp` + `fflush` + `fsync` + atomic `rename()`, preventing corrupt saves if power is cut mid-write.
 - Fixed `cJSON_free(storyJson)` → `cJSON_Delete(storyJson)` (eliminating full `nodes.json` tree leaks on every story open) + freed all loaded session/parameter JSON trees.
 - Fixed `time_wait()` debounce to use `CLOCK_MONOTONIC` instead of CPU `clock()`.
 - Guarded `NULL` `opendir()`, `< 4`-char filename under-reads, and non-`Artist_Album_Track_Title.mp3` filenames in Music Player.
@@ -102,6 +107,8 @@ All new parameters are backwards-compatible with Telmi Sync. Omit any key to use
 | `audioVolumeMaxNightMode` | float (`0.0–1.0`) | disabled | Max volume cap while Night Mode is active. |
 | `audioVolumeMaxHeadphones` | float (`0.0–1.0`) | disabled | Max volume cap when headphones are connected (Flip GPIO 45). |
 | `audioLoudnessBoost` | bool | `false` | +3.8 dB PCM loudness boost with smooth C¹ soft limiter. |
+| `audioAutoLevel` | bool | `true` | Silence-gated RMS auto-leveler (`0.65×–2.0×`) normalizing volume across stories/podcasts without pumping hiss during pauses. |
+| `nightModeWarmAudio` | bool | `true` | Gentle ~5.5 kHz warm bedtime radio low-pass EQ during Night Mode playback. |
 | `storySleepTimerMinutes` | int | `0` | Story / Night Mode sleep timer in minutes (`0` = disabled). |
 | `musicSleepTimerMinutes` | int | `0` | Music Player sleep timer in minutes (`0` = disabled). |
 | `sleepFadeSeconds` | int | `30` | Smooth PCM fade-out duration before sleep timer shutdown. |
