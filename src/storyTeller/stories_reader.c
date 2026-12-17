@@ -82,19 +82,10 @@ static bool preloadJoined = false;
 static bool libraryIndexed = false;
 static char preloadCacheDir[512] = "";
 
-// Background Page N+1 thumbnail pre-warming worker (pure disk cache, zero SDL renderer access)
-static pthread_t prewarmThread;
-static pthread_mutex_t prewarmMutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t prewarmCond = PTHREAD_COND_INITIALIZER;
-static bool prewarmStarted = false;
-static bool prewarmQuit = false;
-static bool prewarmHasJob = false;
-static unsigned int prewarmGen = 0u;
-static int prewarmCount = 0;
-static int prewarmTargetWidth = 171;
-static char prewarmPaths[9][640];
-static char prewarmCacheDir[512] = "";
-static int lastPrewarmedNextPage = -1;
+// Single-threaded idle-tick Page N+1 thumbnail pre-warmer (100% SDL2 thread-safe!)
+static int prewarmPageIndex = -1;
+static int prewarmNextSlot = 9;
+static unsigned long prewarmReadyAfterMs = 0;
 
 // 180ms debounced title.mp3 preview
 static bool titlePreviewPending = false;
@@ -874,7 +865,7 @@ static void stories_drawTimeline(bool forceDraw) {
     video_screenWriteFont(strCurrent, fontRegular20, colorWhite, 85, 244, SDL_ALIGN_LEFT);
     video_screenWriteFont(strTotal, fontRegular20, colorWhite, 554, 244, SDL_ALIGN_RIGHT);
     if (storiesNightModePlaying) {
-        char strCount[16];
+        char strCount[32];
         snprintf(strCount, sizeof(strCount), "%i / %i", storiesNightModeIndex + 1, stories_nightMode_count());
         video_screenWriteFont(strCount, fontRegular20, colorWhite, 298, 244, SDL_ALIGN_RIGHT);
     }
@@ -1862,6 +1853,51 @@ void stories_update(void) {
     if (!stories_callCallback()) {
         stories_screenUpdate();
     }
+
+    // Idle-tick Page N+1 thumbnail pre-warming: warm 1 missing cover per idle tick
+    // on the main thread (zero SDL2 threading races, never runs during 60fps animations!).
+    if (storiesCount > 9 &&
+        session.actionKey[0] == '\0' &&
+        storiesDiplayMode == STORIES_DISPLAY_MODE_TILES &&
+        !storiesNightModePlaying &&
+        !titlePreviewPending &&
+        prewarmPageIndex >= 0 &&
+        prewarmNextSlot < 9 &&
+        !video_anim_isActive() &&
+        hal_display_isEnabled() &&
+        time_monotonicMs() >= prewarmReadyAfterMs) {
+        int sIdx = prewarmPageIndex * 9 + prewarmNextSlot;
+        prewarmNextSlot++;
+        if (sIdx < storiesCount && storiesList != NULL) {
+            char baseDir[512], imgPath[640];
+            path_storiesDir(baseDir, sizeof(baseDir));
+            snprintf(imgPath, sizeof(imgPath), "%s%s/title.png", baseDir, storiesList[sIdx]);
+            const char *cacheDir = video_getThumbCacheDir();
+            if (!thumb_cache_hasValid(cacheDir, imgPath, 171)) {
+                SDL_Surface *img = IMG_Load(imgPath);
+                if (img != NULL) {
+                    if (img->w > 171 && img->h > 0) {
+                        int dstH = (int) (((int64_t) img->h * 171 + img->w / 2) / img->w);
+                        if (dstH >= 1 && dstH <= 1024 && img->h > dstH) {
+                            SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_ARGB8888, 0);
+                            if (rgba != NULL) {
+                                uint32_t *dstPix = (uint32_t *) malloc((size_t) 171 * (size_t) dstH * sizeof(uint32_t));
+                                if (dstPix != NULL) {
+                                    if (thumb_downscaleArgb((const uint32_t *) rgba->pixels, rgba->w, rgba->h,
+                                                            rgba->pitch / 4, 171, dstH, dstPix)) {
+                                        thumb_cache_saveArgb(cacheDir, imgPath, 171, dstPix, 171, dstH);
+                                    }
+                                    free(dstPix);
+                                }
+                                SDL_FreeSurface(rgba);
+                            }
+                        }
+                    }
+                    SDL_FreeSurface(img);
+                }
+            }
+        }
+    }
 }
 
 // --- Background Library Indexing ---
@@ -1936,106 +1972,18 @@ static void stories_indexLibrarySync(void) {
     libraryIndexed = true;
 }
 
-static void *stories_prewarmWorker(void *arg) {
-    (void) arg;
-    char localPaths[9][640];
-    char localCacheDir[512];
-    while (true) {
-        int localCount = 0;
-        int localW = 171;
-        unsigned int localGen = 0u;
-
-        pthread_mutex_lock(&prewarmMutex);
-        while (!prewarmHasJob && !prewarmQuit) {
-            pthread_cond_wait(&prewarmCond, &prewarmMutex);
-        }
-        if (prewarmQuit) {
-            pthread_mutex_unlock(&prewarmMutex);
-            break;
-        }
-        localCount = prewarmCount;
-        localW = prewarmTargetWidth;
-        localGen = prewarmGen;
-        snprintf(localCacheDir, sizeof(localCacheDir), "%s", prewarmCacheDir);
-        for (int i = 0; i < localCount; ++i) {
-            memcpy(localPaths[i], prewarmPaths[i], sizeof(localPaths[i]));
-            localPaths[i][sizeof(localPaths[i]) - 1] = '\0';
-        }
-        prewarmHasJob = false;
-        pthread_mutex_unlock(&prewarmMutex);
-
-        for (int i = 0; i < localCount; ++i) {
-            pthread_mutex_lock(&prewarmMutex);
-            bool abortJob = prewarmQuit || (prewarmGen != localGen);
-            pthread_mutex_unlock(&prewarmMutex);
-            if (abortJob) break;
-
-            if (thumb_cache_hasValid(localCacheDir, localPaths[i], localW)) {
-                continue;
-            }
-            SDL_Surface *img = IMG_Load(localPaths[i]);
-            if (img != NULL) {
-                if (img->w > localW && img->h > 0) {
-                    int dstH = (int) (((int64_t) img->h * (int64_t) localW + img->w / 2) / img->w);
-                    if (dstH >= 1 && dstH <= 1024 && img->h > dstH) {
-                        SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_ARGB8888, 0);
-                        if (rgba != NULL) {
-                            uint32_t *dstPix = (uint32_t *) malloc((size_t) localW * (size_t) dstH * sizeof(uint32_t));
-                            if (dstPix != NULL) {
-                                if (thumb_downscaleArgb((const uint32_t *) rgba->pixels, rgba->w, rgba->h,
-                                                        rgba->pitch / 4, localW, dstH, dstPix)) {
-                                    thumb_cache_saveArgb(localCacheDir, localPaths[i], localW, dstPix, localW, dstH);
-                                }
-                                free(dstPix);
-                            }
-                            SDL_FreeSurface(rgba);
-                        }
-                    }
-                }
-                SDL_FreeSurface(img);
-                usleep(3000); // Yield cleanly so 60fps foreground animations never stutter
-            }
-        }
-    }
-    return NULL;
-}
-
 static void stories_prewarmPage(int page, int totalPages) {
-    if (storiesCount <= 0 || storiesList == NULL || totalPages <= 1 || page == lastPrewarmedNextPage) {
+    if (storiesCount <= 0 || storiesList == NULL || totalPages <= 1) {
+        prewarmPageIndex = -1;
+        prewarmNextSlot = 9;
         return;
     }
-    int baseIndex = page * 9;
-    if (baseIndex >= storiesCount) return;
-
-    char baseDir[512];
-    path_storiesDir(baseDir, sizeof(baseDir));
-    const char *cacheDir = video_getThumbCacheDir();
-
-    pthread_mutex_lock(&prewarmMutex);
-    if (prewarmQuit) {
-        pthread_mutex_unlock(&prewarmMutex);
+    if (page == prewarmPageIndex) {
         return;
     }
-    if (!prewarmStarted) {
-        prewarmStarted = (pthread_create(&prewarmThread, NULL, stories_prewarmWorker, NULL) == 0);
-        if (!prewarmStarted) {
-            pthread_mutex_unlock(&prewarmMutex);
-            return;
-        }
-    }
-    snprintf(prewarmCacheDir, sizeof(prewarmCacheDir), "%s", cacheDir);
-    prewarmTargetWidth = 171;
-    prewarmCount = 0;
-    for (int p = 0; p < 9 && (baseIndex + p) < storiesCount; ++p) {
-        snprintf(prewarmPaths[prewarmCount], sizeof(prewarmPaths[prewarmCount]),
-                 "%s%s/title.png", baseDir, storiesList[baseIndex + p]);
-        prewarmCount++;
-    }
-    prewarmGen++;
-    prewarmHasJob = (prewarmCount > 0);
-    lastPrewarmedNextPage = page;
-    pthread_cond_signal(&prewarmCond);
-    pthread_mutex_unlock(&prewarmMutex);
+    prewarmPageIndex = page;
+    prewarmNextSlot = 0;
+    prewarmReadyAfterMs = time_monotonicMs() + 260UL; // wait for page transition to settle
 }
 
 static void *stories_preloadWorker(void *arg) {
@@ -2076,16 +2024,8 @@ void stories_preloadWait(void) {
 
 void stories_shutdown(void) {
     stories_preloadWait();
-    pthread_mutex_lock(&prewarmMutex);
-    prewarmQuit = true;
-    prewarmHasJob = false;
-    bool needJoin = prewarmStarted;
-    pthread_cond_broadcast(&prewarmCond);
-    pthread_mutex_unlock(&prewarmMutex);
-    if (needJoin) {
-        pthread_join(prewarmThread, NULL);
-        prewarmStarted = false;
-    }
+    prewarmPageIndex = -1;
+    prewarmNextSlot = 9;
 }
 
 void stories_init(void) {

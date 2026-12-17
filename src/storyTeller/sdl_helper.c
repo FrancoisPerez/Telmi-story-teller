@@ -1229,10 +1229,18 @@ static void video_presentFrame(void) {
             video_showBar();
             SDL_SetClipRect(screen, NULL);
 
+            // NOTE: On Miyoo Mini, MMIYOO_UpdateTexture() is a zero-copy pointer store that
+            // ignores the rect parameter and always reads a full 640x480 frame starting from
+            // `pixels`! Always pass screen->pixels + NULL rect on Miyoo (while still enjoying
+            // the 90%+ RAM blit savings from our clipped appSurface->screen dirty-rect above!).
+#ifdef PLATFORM_MIYOOMINI
+            SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
+#else
             const Uint8 *srcPtr = (const Uint8 *) screen->pixels +
                                   uploadRect.y * screen->pitch +
                                   uploadRect.x * screen->format->BytesPerPixel;
             SDL_UpdateTexture(texture, &uploadRect, srcPtr, screen->pitch);
+#endif
             SDL_RenderCopy(renderer, texture, NULL, NULL);
             SDL_RenderPresent(renderer);
             lastAnimPresentMs = SDL_GetTicks();

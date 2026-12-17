@@ -136,8 +136,13 @@ flash_telmi_logo() {
 launch_storyteller() {
     log "\n:: Launch Story Teller"
     cd $sysdir
-    # LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller 2>&1 | tee -a "$sysdir/logs/StoryTeller.log"
-    LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller
+    if [ -f "$sysdir/config/.logging" ]; then
+        LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller >> "$sysdir/logs/StoryTeller.log" 2>&1
+        rc=$?
+        log "storyTeller exited with code $rc"
+    else
+        LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller
+    fi
     sync
 }
 
