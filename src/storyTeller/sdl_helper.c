@@ -52,6 +52,7 @@ static UiTransitionType pendingTransType = UI_TRANS_NONE;
 static uint32_t pendingTransDurationMs = 0;
 static UiRect pendingTransHeroRect = {0, 0, 0, 0};
 static uint32_t lastAnimPresentMs = 0;
+static bool holdRingDirty = false;
 
 // Focus resting/lifted card state
 static UiRect focusCardTargetRect = {0, 0, 0, 0};
@@ -802,13 +803,11 @@ static void video_showAppLock(void) {
              animState.hud.lockWasLocked ? "storytellerLock.png" : "storytellerUnlock.png");
     SDL_Surface *image = video_loadAndCacheImage(imagePath);
     if (image != NULL) {
-        int yOff = (int) lroundf((animState.hud.lockSlide.value - 1.0f) * 44.0f);
+        // Slide smoothly up from bottom without expensive 307K-pixel double-alpha multiply on Cortex-A7!
+        int yOff = (int) lroundf((1.0f - animState.hud.lockSlide.value) * 90.0f);
         int xOff = (int) lroundf(animState.hud.lockWiggle.offset);
-        Uint8 alpha = video_clampAlpha(animState.hud.lockSlide.value * 255.0f);
-        SDL_SetSurfaceAlphaMod(image, alpha);
         SDL_Rect dstRect = {xOff, yOff, 0, 0};
         SDL_BlitSurface(image, NULL, screen, &dstRect);
-        SDL_SetSurfaceAlphaMod(image, 255);
     }
 }
 
@@ -1104,11 +1103,12 @@ static void video_presentFrame(void) {
         video_showBar();
     }
 
-    SDL_RenderClear(renderer);
+    // Full-screen opaque 640x480 texture covers 100% of the viewport — skip redundant clear.
     SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
     SDL_RenderCopy(renderer, texture, NULL, NULL);
     SDL_RenderPresent(renderer);
     lastAnimPresentMs = SDL_GetTicks();
+    holdRingDirty = false;
 }
 
 void video_applyToVideo(void) {
@@ -1305,19 +1305,16 @@ void video_anim_triggerScreenBounce(int dirX) {
     uint32_t nowMs = SDL_GetTicks();
     ui_anim_touchActivity(&animState, nowMs);
     ui_anim_triggerScreenBounce(&animState, dirX, nowMs);
-    video_presentFrame();
 }
 
 void video_anim_triggerLockWiggle(void) {
     if (!animState.enabled || !hal_display_isEnabled()) return;
     ui_anim_triggerLockWiggle(&animState, SDL_GetTicks());
-    video_presentFrame();
 }
 
 void video_anim_showToast(const char *text, uint32_t holdMs) {
     if (!animState.enabled || !hal_display_isEnabled()) return;
     ui_anim_showToast(&animState, text, holdMs, SDL_GetTicks());
-    video_presentFrame();
 }
 
 void video_anim_setHoldRing(bool active, int cx, int cy, int radius, float progress) {
@@ -1326,14 +1323,13 @@ void video_anim_setHoldRing(bool active, int cx, int cy, int radius, float progr
     ui_anim_setHoldRing(&animState, active, cx, cy, radius, progress);
     if (hal_display_isEnabled() && (active || wasActive) &&
         (active != wasActive || fabsf(progress - prevProg) >= 0.015f)) {
-        video_presentFrame();
+        holdRingDirty = true;
     }
 }
 
 void video_anim_triggerStarPop(int cx, int cy, bool added) {
     if (!animState.enabled || !hal_display_isEnabled()) return;
     ui_anim_triggerStarPop(&animState, cx, cy, added, SDL_GetTicks());
-    video_presentFrame();
 }
 
 void video_anim_setAmbientGlow(bool enabled) {
@@ -1360,7 +1356,7 @@ void video_anim_tick(void) {
     }
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
-    bool highRate = ui_anim_isActive(&animState);
+    bool highRate = ui_anim_isActive(&animState) || holdRingDirty;
     bool ambientOnly = !highRate && ui_anim_isAmbientActive(&animState);
     if (!highRate && !ambientOnly) {
         return;
@@ -1369,7 +1365,8 @@ void video_anim_tick(void) {
         SDL_Delay(12u - (nowMs - lastAnimPresentMs));
         nowMs = SDL_GetTicks();
     }
-    if (ui_anim_tick(&animState, nowMs)) {
+    bool ticked = ui_anim_tick(&animState, nowMs);
+    if (ticked || holdRingDirty) {
         video_presentFrame();
         if (fadeToBlackActive && !animState.transition.active) {
             void (*cb)(void) = fadeToBlackCallback;

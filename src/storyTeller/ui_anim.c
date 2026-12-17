@@ -191,6 +191,12 @@ bool ui_anim_isEnabled(const UiAnimState *state) {
     return state != NULL && state->enabled;
 }
 
+static void ui_anim_seedTickIfIdle(UiAnimState *state, bool wasActive, uint32_t nowMs) {
+    if (!wasActive && state != NULL) {
+        state->lastTickMs = nowMs;
+    }
+}
+
 void ui_anim_startTransition(UiAnimState *state, UiTransitionType type, uint32_t nowMs,
                              uint32_t durationMs, UiRect heroRect) {
     if (state == NULL) return;
@@ -200,6 +206,7 @@ void ui_anim_startTransition(UiAnimState *state, UiTransitionType type, uint32_t
         state->transition.active = false;
         return;
     }
+    bool wasActive = ui_anim_isActive(state);
     state->focus.active = false;
     state->screenBounce.active = false;
     state->screenBounce.offset = 0.0f;
@@ -210,7 +217,7 @@ void ui_anim_startTransition(UiAnimState *state, UiTransitionType type, uint32_t
     state->transition.progress = 0.0f;
     state->transition.heroRect = heroRect;
     state->transition.active = true;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_cancelTransition(UiAnimState *state) {
@@ -240,6 +247,7 @@ void ui_anim_focusMove(UiAnimState *state, int fromX, int fromY, int toX, int to
         return;
     }
 
+    bool wasActive = ui_anim_isActive(state);
     if (!state->focus.active) {
         ui_spring_init(&state->focus.x, (float) fromX, UI_SPRING_OMEGA_FOCUS);
         ui_spring_init(&state->focus.y, (float) fromY, UI_SPRING_OMEGA_FOCUS);
@@ -252,7 +260,7 @@ void ui_anim_focusMove(UiAnimState *state, int fromX, int fromY, int toX, int to
     ui_spring_init(&state->focus.lift, 0.25f, UI_SPRING_OMEGA_LIFT);
     ui_spring_setTarget(&state->focus.lift, 1.0f, false);
     state->focus.liftActive = true;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_focusTriggerLift(UiAnimState *state, uint32_t nowMs) {
@@ -262,10 +270,11 @@ void ui_anim_focusTriggerLift(UiAnimState *state, uint32_t nowMs) {
         state->focus.liftActive = false;
         return;
     }
+    bool wasActive = ui_anim_isActive(state);
     ui_spring_init(&state->focus.lift, 0.0f, UI_SPRING_OMEGA_LIFT);
     ui_spring_setTarget(&state->focus.lift, 1.0f, false);
     state->focus.liftActive = true;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_focusCancel(UiAnimState *state) {
@@ -284,6 +293,7 @@ void ui_anim_focusCancel(UiAnimState *state) {
 
 void ui_anim_triggerScreenBounce(UiAnimState *state, int dirX, uint32_t nowMs) {
     if (state == NULL || !state->enabled || dirX == 0) return;
+    bool wasActive = ui_anim_isActive(state);
     state->screenBounce.active = true;
     state->screenBounce.isWiggle = false;
     state->screenBounce.dir = dirX > 0 ? 1 : -1;
@@ -291,11 +301,12 @@ void ui_anim_triggerScreenBounce(UiAnimState *state, int dirX, uint32_t nowMs) {
     state->screenBounce.startMs = nowMs;
     state->screenBounce.durationMs = UI_BOUNCE_DURATION_MS;
     state->screenBounce.offset = 0.0f;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_triggerLockWiggle(UiAnimState *state, uint32_t nowMs) {
     if (state == NULL || !state->enabled) return;
+    bool wasActive = ui_anim_isActive(state);
     state->hud.lockWiggle.active = true;
     state->hud.lockWiggle.isWiggle = true;
     state->hud.lockWiggle.dir = 1;
@@ -303,11 +314,12 @@ void ui_anim_triggerLockWiggle(UiAnimState *state, uint32_t nowMs) {
     state->hud.lockWiggle.startMs = nowMs;
     state->hud.lockWiggle.durationMs = UI_WIGGLE_DURATION_MS;
     state->hud.lockWiggle.offset = 0.0f;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_triggerBarNudge(UiAnimState *state, int dirY, uint32_t nowMs) {
     if (state == NULL || !state->enabled || dirY == 0) return;
+    bool wasActive = ui_anim_isActive(state);
     state->hud.barNudge.active = true;
     state->hud.barNudge.isWiggle = false;
     state->hud.barNudge.dir = dirY > 0 ? 1 : -1;
@@ -315,7 +327,7 @@ void ui_anim_triggerBarNudge(UiAnimState *state, int dirY, uint32_t nowMs) {
     state->hud.barNudge.startMs = nowMs;
     state->hud.barNudge.durationMs = UI_NUDGE_DURATION_MS;
     state->hud.barNudge.offset = 0.0f;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_showToast(UiAnimState *state, const char *text, uint32_t holdMs, uint32_t nowMs) {
@@ -327,6 +339,7 @@ void ui_anim_showToast(UiAnimState *state, const char *text, uint32_t holdMs, ui
         state->toast.slide = 0.0f;
         return;
     }
+    bool wasActive = ui_anim_isActive(state);
     // If pill is already visible, refresh hold time cleanly without bouncing back up!
     if (state->toast.active && state->toast.slide >= 0.85f) {
         state->toast.startMs = (nowMs >= UI_TOAST_SLIDE_MS) ? (nowMs - UI_TOAST_SLIDE_MS) : 0u;
@@ -336,7 +349,7 @@ void ui_anim_showToast(UiAnimState *state, const char *text, uint32_t holdMs, ui
         state->toast.slide = 0.0f;
     }
     state->toast.active = true;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_setHoldRing(UiAnimState *state, bool active, int cx, int cy, int radius, float progress) {
@@ -350,6 +363,7 @@ void ui_anim_setHoldRing(UiAnimState *state, bool active, int cx, int cy, int ra
 
 void ui_anim_triggerStarPop(UiAnimState *state, int cx, int cy, bool added, uint32_t nowMs) {
     if (state == NULL || !state->enabled) return;
+    bool wasActive = ui_anim_isActive(state);
     state->starPop.active = true;
     state->starPop.added = added;
     state->starPop.cx = cx;
@@ -357,7 +371,7 @@ void ui_anim_triggerStarPop(UiAnimState *state, int cx, int cy, bool added, uint
     state->starPop.startMs = nowMs;
     state->starPop.durationMs = UI_STAR_POP_MS;
     state->starPop.progress = 0.0f;
-    state->lastTickMs = nowMs;
+    ui_anim_seedTickIfIdle(state, wasActive, nowMs);
 }
 
 void ui_anim_setAmbientGlow(UiAnimState *state, bool enabled, uint32_t nowMs) {
