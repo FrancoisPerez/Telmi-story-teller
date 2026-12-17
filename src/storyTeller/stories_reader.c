@@ -1542,12 +1542,25 @@ void stories_previous(void) {
 }
 
 void stories_forceRefreshScreen(void) {
-    if (applock_isLockRecentlyChanged() || applock_isUnlocking() || app_volume_isShowed() || app_brightness_isShowed()) {
-        hal_display_setScreen(true);
-    } else {
-        hal_display_setScreen(session.screenEnabled);
+    bool hudNeedsScreen = applock_isLockRecentlyChanged() || applock_isUnlocking() || app_volume_isShowed() || app_brightness_isShowed();
+    if (hudNeedsScreen) {
+        video_anim_cancelFadeToBlack();
+        if (!hal_display_isEnabled()) {
+            hal_display_setScreen(true);
+            video_applyToVideo();
+        } else {
+            video_refreshHud();
+        }
+        return;
     }
-    video_applyToVideo();
+    if (!session.screenEnabled) {
+        if (hal_display_isEnabled() && !video_anim_isFadingToBlack()) {
+            video_anim_startFadeToBlack(280, stories_onBedtimeFadeComplete);
+        }
+        return;
+    }
+    hal_display_setScreen(true);
+    video_refreshHud();
 }
 
 void stories_menu(void) {

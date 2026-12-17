@@ -391,6 +391,7 @@ void ui_anim_setAmbientEq(UiAnimState *state, bool enabled, uint32_t nowMs) {
 void ui_anim_hudSyncBar(UiAnimState *state, UiHudBarKind kind, bool visible,
                         int fillHeight, int maxHeight, uint32_t nowMs) {
     if (state == NULL) return;
+    bool wasActive = ui_anim_isActive(state);
     bool immediate = !state->enabled;
     if (visible && kind != UI_HUD_BAR_NONE) {
         bool kindChanged = (state->hud.barKind != kind) || (state->hud.barSlide.value < 0.05f);
@@ -404,13 +405,15 @@ void ui_anim_hudSyncBar(UiAnimState *state, UiHudBarKind kind, bool visible,
             state->hud.barKind = UI_HUD_BAR_NONE;
         }
     }
-    if (!immediate && (state->hud.barSlide.active || state->hud.barFill.active)) {
+    // Only seed lastTickMs when transitioning from idle -> active so we never clobber dt!
+    if (!wasActive && !immediate && (state->hud.barSlide.active || state->hud.barFill.active)) {
         state->lastTickMs = nowMs;
     }
 }
 
 void ui_anim_hudSyncLock(UiAnimState *state, bool visible, bool isLocked, uint32_t nowMs) {
     if (state == NULL) return;
+    bool wasActive = ui_anim_isActive(state);
     bool immediate = !state->enabled;
     if (visible) {
         state->hud.lockWasLocked = isLocked;
@@ -418,7 +421,7 @@ void ui_anim_hudSyncLock(UiAnimState *state, bool visible, bool isLocked, uint32
     } else {
         ui_spring_setTarget(&state->hud.lockSlide, 0.0f, immediate);
     }
-    if (!immediate && state->hud.lockSlide.active) {
+    if (!wasActive && !immediate && state->hud.lockSlide.active) {
         state->lastTickMs = nowMs;
     }
 }

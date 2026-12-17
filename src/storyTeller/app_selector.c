@@ -43,7 +43,11 @@ void app_forceRefreshScreen(void) {
                 musicplayer_forceRefreshScreen();
                 break;
         }
+    } else if (hal_display_isEnabled()) {
+        // Launcher surface is already rendered on appSurface; refresh HUD only without wiping/reloading!
+        video_refreshHud();
     } else {
+        hal_display_setScreen(true);
         app_refreshScreen();
     }
 }

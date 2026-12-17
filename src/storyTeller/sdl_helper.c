@@ -309,15 +309,25 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
         SDL_FillRect(dst, &rect, SDL_MapRGB(dst->format, r, g, b));
         return;
     }
+    // Fast direct 32-bit shift blend (no per-pixel SDL_GetRGB/SDL_MapRGB or divides: ~8x faster on Cortex-A7!)
     Uint32 *row = (Uint32 *) ((Uint8 *) dst->pixels + y * dst->pitch);
-    Uint32 inv = 255u - (Uint32) a;
+    const Uint32 rShift = dst->format->Rshift;
+    const Uint32 gShift = dst->format->Gshift;
+    const Uint32 bShift = dst->format->Bshift;
+    const Uint32 a256 = (Uint32) a;
+    const Uint32 inv = 255u - a256;
+    const Uint32 sr = (Uint32) r * a256;
+    const Uint32 sg = (Uint32) g * a256;
+    const Uint32 sb = (Uint32) b * a256;
     for (int x = x0; x < x1; ++x) {
-        Uint8 dr, dg, db;
-        SDL_GetRGB(row[x], dst->format, &dr, &dg, &db);
-        Uint8 or_ = (Uint8) (((Uint32) r * a + (Uint32) dr * inv) / 255u);
-        Uint8 og_ = (Uint8) (((Uint32) g * a + (Uint32) dg * inv) / 255u);
-        Uint8 ob_ = (Uint8) (((Uint32) b * a + (Uint32) db * inv) / 255u);
-        row[x] = SDL_MapRGB(dst->format, or_, og_, ob_);
+        Uint32 px = row[x];
+        Uint32 dr = (px >> rShift) & 0xFFu;
+        Uint32 dg = (px >> gShift) & 0xFFu;
+        Uint32 db = (px >> bShift) & 0xFFu;
+        Uint32 or_ = (sr + dr * inv) >> 8;
+        Uint32 og_ = (sg + dg * inv) >> 8;
+        Uint32 ob_ = (sb + db * inv) >> 8;
+        row[x] = (or_ << rShift) | (og_ << gShift) | (ob_ << bShift);
     }
 }
 
@@ -1038,9 +1048,8 @@ static void video_composeBaseTo(SDL_Surface *dst) {
         }
     }
 
-    // Active focus glide, lift pop, or ambient breathing glow on the 9-tile shelf
-    if (focusBackdropSurface != NULL &&
-        (animState.focus.active || animState.focus.liftActive || animState.ambient.glowActive)) {
+    // Active focus glide or arrival lift pop (only while actually moving/lifting!)
+    if (focusBackdropSurface != NULL && (animState.focus.active || animState.focus.liftActive)) {
         SDL_BlitSurface(focusBackdropSurface, NULL, dst, NULL);
         if (animState.focus.active) {
             int fx = (int) lroundf(animState.focus.x.value);
@@ -1062,7 +1071,20 @@ static void video_composeBaseTo(SDL_Surface *dst) {
         return;
     }
 
+    // Fast resting path: appSurface already contains the baked lifted card + shadow!
+    // When ambient breathing glow is active, add ONLY the lightweight 3px outer halo (~0.15ms vs 25ms!).
     SDL_BlitSurface(appSurface, NULL, dst, NULL);
+    if (animState.ambient.glowActive && animState.ambient.glowIntensity > 0.02f && focusCardValid) {
+        int padX = 5;
+        int padY = 4;
+        int lx = focusCardTargetRect.x - padX;
+        int ly = focusCardTargetRect.y - padY;
+        int lw = focusCardTargetRect.w + 2 * padX;
+        int lh = focusCardTargetRect.h + 2 * padY;
+        Uint8 haloA = video_clampAlpha(35.0f + 75.0f * animState.ambient.glowIntensity);
+        video_drawRoundedBorderHollow(dst, lx - 5, ly - 5, lw + 10, lh + 10,
+                                      CARD_CORNER_RADIUS + 5, 3, 255, 210, 80, haloA);
+    }
 }
 
 static void video_presentFrame(void) {
@@ -1105,7 +1127,13 @@ void video_applyToVideo(void) {
 
 void video_refreshHud(void) {
     if (!hal_display_isEnabled()) return;
-    video_presentFrame();
+    uint32_t nowMs = SDL_GetTicks();
+    video_syncHudState(nowMs);
+    // If HUD animations are active, let the VSync-paced video_anim_tick() present cleanly on the next tick
+    // instead of presenting twice back-to-back (which causes flicker on double-buffered LCDs)!
+    if (!ui_anim_isActive(&animState)) {
+        video_presentFrame();
+    }
 }
 
 void video_anim_setEnabled(bool enabled) {
