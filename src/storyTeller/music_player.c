@@ -37,6 +37,7 @@ static int musicPlayerDrawInterfaceTime = -1;
 static long int musicPlayerScreenUpdateTime = 0;
 static long int musicPlayerLastActivity = 0;
 static long int musicPlayerSleepTimerEnd = 0;
+static long int musicPlayerLastCheckpoint = 0;
 
 // Cached static player backdrop (rebuilt only on track/repeat/duration change, not every 1s tick!).
 static SDL_Surface *musicBackdropCache = NULL;
@@ -133,6 +134,20 @@ static void musicplayer_saveSession(void) {
         musicPlayerTrackIndex,
         audio_getPosition()
     );
+    musicPlayerLastCheckpoint = get_time();
+}
+
+static void musicplayer_clearSessionFile(void) {
+    char path[512];
+    musicplayer_appSavePath(path, sizeof(path));
+    remove(path);
+}
+
+static void musicplayer_checkpointPlayback(bool force) {
+    if (musicPlayerTracksCount == 0 || !audio_isPlaying()) return;
+    long int now = get_time();
+    if (!force && (now - musicPlayerLastCheckpoint) < 20) return;
+    musicplayer_saveSession();
 }
 
 static void musicplayer_loadSession(void) {
@@ -392,6 +407,9 @@ void musicplayer_update(void) {
     if (!musicplayer_callCallback()) {
         musicplayer_screenUpdate(false);
     }
+    if (audio_isPlaying() && !audio_isPaused()) {
+        musicplayer_checkpointPlayback(false);
+    }
 }
 
 static void musicplayer_screenActivate(void) {
@@ -428,6 +446,7 @@ static void musicplayer_load(void) {
     if (paused) {
         audio_pause();
     }
+    musicplayer_checkpointPlayback(true);
     musicplayer_screenUpdate(true);
 }
 
@@ -535,6 +554,7 @@ static void musicplayer_rewind(int deltaSec) {
         return;
     }
     audio_setPosition(musicPlayerTrackPosition);
+    musicplayer_checkpointPlayback(true);
     musicplayer_interfaceplayer_drawInterface(true);
 }
 
@@ -644,6 +664,7 @@ void musicplayer_pause(void) {
             audio_pause();
             musicPlayerTrackPosition = audio_getPosition();
             musicplayer_autosleep_unlock();
+            musicplayer_checkpointPlayback(true);
         }
     }
 }
@@ -658,6 +679,7 @@ bool musicplayer_home(void) {
             musicPlayerTrackPosition = audio_getPosition();
         }
         musicplayer_sleepTimer_clear();
+        musicplayer_clearSessionFile();
         audio_free_music();
         return true;
     }

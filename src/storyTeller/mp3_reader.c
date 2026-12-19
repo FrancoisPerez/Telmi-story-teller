@@ -538,7 +538,7 @@ double audio_getDuration(void) { return musicDuration; }
 
 double audio_getPosition(void) {
     pthread_mutex_lock(&audioMutex);
-    double position = currentPosition;
+    double position = seekRequested ? seekTarget : currentPosition;
     pthread_mutex_unlock(&audioMutex);
     return position;
 }

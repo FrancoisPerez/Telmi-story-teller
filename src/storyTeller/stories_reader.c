@@ -56,6 +56,7 @@ typedef struct {
     bool sleepPendingEnd;
     bool autoNextPending;
     long int autoNextTriggerTime;
+    long int lastCheckpointTime;
 } StorySession;
 
 static StorySession session;
@@ -417,7 +418,23 @@ static void stories_drawStarBadge(int bx, int by) {
 
 // --- Session save/load ---
 
+static double stories_currentSaveTime(void) {
+    if ((storiesNightModePlaying || (session.actionKey[0] != '\0' && session.autoplay)) &&
+        audio_isPlaying()) {
+        return audio_getPosition();
+    }
+    return session.time;
+}
+
+static void stories_clearAppSessionFile(void) {
+    char savePath[512];
+    path_appSaveFile(savePath, sizeof(savePath));
+    remove(savePath);
+}
+
 static void stories_saveSession(const char *jsonPath) {
+    double saveTime = stories_currentSaveTime();
+    session.time = saveTime;
     if (storiesNightModeEnabled) {
         if (storiesNightModePlaying) {
             hal_fileSave(
@@ -429,7 +446,7 @@ static void stories_saveSession(const char *jsonPath) {
                 storiesNightModePlaylist[8], storiesNightModePlaylist[9], storiesNightModePlaylist[10], storiesNightModePlaylist[11],
                 storiesNightModePlaylist[12], storiesNightModePlaylist[13], storiesNightModePlaylist[14], storiesNightModePlaylist[15],
                 storiesNightModeIndex,
-                session.time
+                saveTime
             );
         }
     } else {
@@ -448,11 +465,26 @@ static void stories_saveSession(const char *jsonPath) {
             storiesList[storyIndex],
             session.actionKey,
             session.actionOptionIndex,
-            session.time,
+            saveTime,
             stories_getPlayingTime(),
             jsonInventory
         );
     }
+}
+
+static void stories_checkpointPlayback(bool force) {
+    if (storiesCount == 0) return;
+    bool playingStory = (!storiesNightModeEnabled && session.actionKey[0] != '\0' && session.autoplay);
+    bool playingNight = (storiesNightModeEnabled && storiesNightModePlaying);
+    if (!playingStory && !playingNight) return;
+    long int now = get_time();
+    if (!force && (now - session.lastCheckpointTime) < 20) {
+        return;
+    }
+    session.lastCheckpointTime = now;
+    char savePath[512];
+    path_appSaveFile(savePath, sizeof(savePath));
+    stories_saveSession(savePath);
 }
 
 static bool stories_loadJsonSession(const char *pathJson) {
@@ -539,7 +571,7 @@ static void stories_saveCurrentSession(void) {
 }
 
 static void stories_loadCurrentSession(void) {
-    if (storiesNightModeEnabled || !storiesHasSaveList[storyIndex]) return;
+    if (storiesNightModeEnabled || session.actionKey[0] != '\0' || !storiesHasSaveList[storyIndex]) return;
     char dir[512], jsonPath[640];
     path_savesDir(dir, sizeof(dir));
     snprintf(jsonPath, sizeof(jsonPath), "%s%s", dir, storiesList[storyIndex]);
@@ -640,6 +672,7 @@ static bool stories_nightMode_addToPlaylist(void) {
 static void stories_nightMode_play(void) {
     callback_stories_audio_hook = callback_stories_nightMode;
     audio_play_path(storiesNightModePlaylist[storiesNightModeIndex], session.time, true);
+    stories_checkpointPlayback(true);
 }
 
 static void stories_nightMode_resume(void) {
@@ -684,6 +717,7 @@ static void stories_nightMode_next(void) {
         session.showTimeline = false;
         callback_stories_audio_hook = NULL;
         stories_sleepTimer_clear();
+        stories_clearAppSessionFile();
         applock_autoUnlockIfAuto();
         autosleep_unlock(5, 5);
     }
@@ -967,6 +1001,7 @@ static void stories_readStage(void) {
             callback_stories_audio_hook = callback_stories_autoplay;
             session.okAction = cJSON_IsTrue(cJSON_GetObjectItem(controlJson, "ok"));
             autosleep_lock();
+            stories_checkpointPlayback(true);
         } else {
             stories_autosleep_unlock();
         }
@@ -1535,6 +1570,7 @@ static void stories_rewind(double deltaSec) {
         session.time = 0.0;
     }
     audio_setPosition(session.time);
+    stories_checkpointPlayback(true);
 }
 
 void stories_next(void) {
@@ -1707,6 +1743,7 @@ void stories_pause(void) {
             } else {
                 stories_autosleep_unlock();
                 audio_pause();
+                stories_checkpointPlayback(true);
             }
             stories_showTimeline();
         }
@@ -1723,6 +1760,7 @@ bool stories_home(void) {
     }
     if (session.actionKey[0] == '\0' || storiesNightModePlaying) {
         stories_saveLastSelected();
+        stories_clearAppSessionFile();
         callback_stories_audio_hook = NULL;
         audio_free_music();
         stories_nightMode_reset();
@@ -1753,6 +1791,7 @@ static void stories_reset(void) {
     stories_volumeOffset_restore();
     stories_sleepTimer_clear();
     stories_cancelTitlePreview();
+    stories_clearAppSessionFile();
     session.autoNextPending = false;
     callback_stories_audio_hook = NULL;
     session.autoplay = false;
@@ -1852,6 +1891,9 @@ void stories_update(void) {
     }
     if (!stories_callCallback()) {
         stories_screenUpdate();
+    }
+    if (audio_isPlaying() && !audio_isPaused()) {
+        stories_checkpointPlayback(false);
     }
 
     // Idle-tick Page N+1 thumbnail pre-warming: warm 1 missing cover per idle tick
