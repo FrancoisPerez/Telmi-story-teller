@@ -28,6 +28,7 @@ void video_initCore(void);
 void video_initRemaining(void);
 void video_audio_init(void);
 void video_audio_quit(void);
+bool video_isDirectFbActive(void);
 
 const char *video_systemResDir(void);
 const char *video_getThumbCacheDir(void);
@@ -58,6 +59,7 @@ void video_anim_setEnabled(bool enabled);
 bool video_anim_isEnabled(void);
 bool video_anim_isActive(void);
 bool video_anim_isAmbientActive(void);
+int video_anim_ambientWaitMs(void);
 void video_anim_tick(void);
 
 void video_anim_prepareTransition(UiTransitionType type, uint32_t durationMs);

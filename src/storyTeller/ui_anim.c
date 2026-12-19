@@ -27,9 +27,10 @@
 #define UI_NUDGE_AMPLITUDE      8.0f
 #define UI_TOAST_SLIDE_MS       190u
 #define UI_STAR_POP_MS          340u
-#define UI_AMBIENT_IDLE_MS      6000u
+#define UI_AMBIENT_IDLE_MS      2200u
 #define UI_AMBIENT_FADEOUT_MS   500u
-#define UI_AMBIENT_STEP_MS      48u // ~20fps low-power ambient cadence
+#define UI_AMBIENT_GLOW_STEP_MS 66u // ~15fps low-power idle aura cadence
+#define UI_AMBIENT_EQ_STEP_MS   48u // ~20fps live equalizer cadence
 
 static float ui_clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -707,11 +708,12 @@ bool ui_anim_tick(UiAnimState *state, uint32_t nowMs) {
         changed = true;
     }
 
-    // Smart Low-Power Ambient (~20fps cadence when no 60fps interactive motion is running)
+    // Smart Low-Power Ambient (~15fps idle aura for 2.2s, ~20fps live EQ when no 60fps interactive motion runs)
     if (state->enabled && (state->ambient.glowActive || state->ambient.eqEnabled)) {
         bool highRate = ui_anim_isActive(state);
         uint32_t ambDt = (nowMs >= state->ambient.lastAmbientTickMs) ? (nowMs - state->ambient.lastAmbientTickMs) : 0u;
-        if (highRate || ambDt >= UI_AMBIENT_STEP_MS) {
+        uint32_t stepMs = state->ambient.eqEnabled ? UI_AMBIENT_EQ_STEP_MS : UI_AMBIENT_GLOW_STEP_MS;
+        if (highRate || ambDt >= stepMs) {
             state->ambient.lastAmbientTickMs = nowMs;
             if (state->ambient.glowActive) {
                 uint32_t idleMs = (nowMs >= state->ambient.lastActivityMs) ? (nowMs - state->ambient.lastActivityMs) : 0u;
@@ -770,4 +772,14 @@ bool ui_anim_isActive(const UiAnimState *state) {
 bool ui_anim_isAmbientActive(const UiAnimState *state) {
     if (state == NULL || !state->enabled) return false;
     return state->ambient.glowActive || state->ambient.eqEnabled;
+}
+
+uint32_t ui_anim_ambientWaitMs(const UiAnimState *state, uint32_t nowMs) {
+    if (!ui_anim_isAmbientActive(state)) return 0u;
+    uint32_t stepMs = state->ambient.eqEnabled ? UI_AMBIENT_EQ_STEP_MS : UI_AMBIENT_GLOW_STEP_MS;
+    uint32_t elapsed = (nowMs >= state->ambient.lastAmbientTickMs)
+                           ? (nowMs - state->ambient.lastAmbientTickMs)
+                           : 0u;
+    if (elapsed >= stepMs) return 0u;
+    return (stepMs - elapsed) + 1u;
 }

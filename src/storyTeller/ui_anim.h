@@ -190,7 +190,9 @@ void ui_anim_hudSyncLock(UiAnimState *state, bool visible, bool isLocked, uint32
 bool ui_anim_tick(UiAnimState *state, uint32_t nowMs);
 // High-rate (60fps VSync) motion active
 bool ui_anim_isActive(const UiAnimState *state);
-// Low-rate (~20fps) ambient-only motion active
+// Low-rate ambient-only motion active (~15fps idle aura, ~20fps live EQ)
 bool ui_anim_isAmbientActive(const UiAnimState *state);
+// Remaining ms until next ambient tick (returns 0 if due now or ambient inactive)
+uint32_t ui_anim_ambientWaitMs(const UiAnimState *state, uint32_t nowMs);
 
 #endif // STORYTELLER_UI_ANIM_H__

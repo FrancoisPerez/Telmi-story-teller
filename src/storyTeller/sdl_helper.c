@@ -5,6 +5,7 @@
 #include "crypt_helpers.h"
 #include "hal_hw.h"
 #include "hal_paths.h"
+#include "miyoo_fb.h"
 #include "mp3_reader.h"
 #include "thumb_cache.h"
 
@@ -57,6 +58,9 @@ static UiRect pendingTransHeroRect = {0, 0, 0, 0};
 static uint32_t lastAnimPresentMs = 0;
 static bool holdRingDirty = false;
 static bool videoRemainingInitialized = false;
+#ifdef PLATFORM_MIYOOMINI
+static bool fbWasScreenOff = false;
+#endif
 
 // Dirty-rect SDL_UpdateTexture tracking (~10x faster HUD / EQ / Aura updates!)
 static bool textureFullUploadNeeded = true;
@@ -333,6 +337,7 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
     const Uint32 sr = (Uint32) r * a256;
     const Uint32 sg = (Uint32) g * a256;
     const Uint32 sb = (Uint32) b * a256;
+    const Uint32 aMask = dst->format->Amask;
     int x = x0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     if ((rShift & 7u) == 0 && (gShift & 7u) == 0 && (bShift & 7u) == 0 &&
@@ -340,15 +345,22 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
         const int rIdx = (int) (rShift >> 3);
         const int gIdx = (int) (gShift >> 3);
         const int bIdx = (int) (bShift >> 3);
+        const int aIdx = (aMask != 0u && (dst->format->Ashift & 7u) == 0 && dst->format->Ashift < 32u)
+                             ? (int) (dst->format->Ashift >> 3)
+                             : -1;
         const uint16x8_t vSr = vdupq_n_u16((uint16_t) sr);
         const uint16x8_t vSg = vdupq_n_u16((uint16_t) sg);
         const uint16x8_t vSb = vdupq_n_u16((uint16_t) sb);
         const uint8x8_t vInv = vdup_n_u8((uint8_t) inv);
+        const uint8x8_t vAlpha255 = vdup_n_u8(255u);
         for (; x + 8 <= x1; x += 8) {
             uint8x8x4_t dstPx = vld4_u8((const uint8_t *) (row + x));
             dstPx.val[rIdx] = vshrn_n_u16(vmlal_u8(vSr, dstPx.val[rIdx], vInv), 8);
             dstPx.val[gIdx] = vshrn_n_u16(vmlal_u8(vSg, dstPx.val[gIdx], vInv), 8);
             dstPx.val[bIdx] = vshrn_n_u16(vmlal_u8(vSb, dstPx.val[bIdx], vInv), 8);
+            if (aIdx >= 0) {
+                dstPx.val[aIdx] = vAlpha255;
+            }
             vst4_u8((uint8_t *) (row + x), dstPx);
         }
     }
@@ -361,7 +373,7 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
         Uint32 or_ = (sr + dr * inv) >> 8;
         Uint32 og_ = (sg + dg * inv) >> 8;
         Uint32 ob_ = (sb + db * inv) >> 8;
-        row[x] = (or_ << rShift) | (og_ << gShift) | (ob_ << bShift);
+        row[x] = aMask | (or_ << rShift) | (og_ << gShift) | (ob_ << bShift);
     }
 }
 
@@ -555,7 +567,8 @@ static void video_drawRoundedBorderHollow(SDL_Surface *dst, int x, int y, int w,
 // --- Public drawing primitives ---
 
 void video_screenBlack(void) {
-    SDL_FillRect(appSurface, NULL, 0);
+    if (appSurface == NULL) return;
+    SDL_FillRect(appSurface, NULL, SDL_MapRGB(appSurface->format, 0, 0, 0));
 }
 
 void video_drawRectangle(int x, int y, int width, int height, Uint8 r, Uint8 g, Uint8 b) {
@@ -1105,7 +1118,7 @@ static void video_composeBaseTo(SDL_Surface *dst) {
 
     if (animState.screenBounce.active) {
         int offX = (int) lroundf(animState.screenBounce.offset);
-        SDL_FillRect(dst, NULL, 0);
+        SDL_FillRect(dst, NULL, SDL_MapRGB(dst->format, 0, 0, 0));
         SDL_Rect dstRect = {offX, 0, 0, 0};
         SDL_BlitSurface(appSurface, NULL, dst, &dstRect);
         return;
@@ -1178,8 +1191,64 @@ static SDL_Rect video_computeLightweightOverlayRect(void) {
     return video_rectClamp(r, screen->w, screen->h);
 }
 
+bool video_isDirectFbActive(void) {
+    return miyoo_fb_isActive();
+}
+
+static bool video_hasOutput(void) {
+    if (screen == NULL) return false;
+#ifdef PLATFORM_MIYOOMINI
+    if (miyoo_fb_isActive()) return true;
+#endif
+    return renderer != NULL && texture != NULL;
+}
+
+static void video_presentSurface(const SDL_Rect *dirtyRect) {
+    if (screen == NULL) return;
+#ifdef PLATFORM_MIYOOMINI
+    if (miyoo_fb_isActive()) {
+        (void) dirtyRect;
+        if (!hal_display_isEnabled()) {
+            fbWasScreenOff = true;
+            return;
+        }
+        if (fbWasScreenOff) {
+            fbWasScreenOff = false;
+            miyoo_fb_syncBuffer();
+        }
+        miyoo_fb_present(screen->pixels, screen->w, screen->h, screen->pitch);
+        return;
+    }
+#endif
+    if (renderer == NULL || texture == NULL) return;
+#ifdef PLATFORM_MIYOOMINI
+    // Fallback SDL2 path on Miyoo Mini: MMIYOO_UpdateTexture ignores the rect parameter
+    // and always reads a full 640x480 frame starting from `pixels`.
+    (void) dirtyRect;
+    SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
+#else
+    if (dirtyRect != NULL && dirtyRect->w > 0 && dirtyRect->h > 0) {
+        const Uint8 *srcPtr = (const Uint8 *) screen->pixels +
+                              dirtyRect->y * screen->pitch +
+                              dirtyRect->x * screen->format->BytesPerPixel;
+        SDL_UpdateTexture(texture, dirtyRect, srcPtr, screen->pitch);
+    } else {
+        SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
+    }
+#endif
+    SDL_RenderCopy(renderer, texture, NULL, NULL);
+    SDL_RenderPresent(renderer);
+}
+
 static void video_presentFrame(void) {
-    if (screen == NULL || renderer == NULL || texture == NULL) return;
+    if (!video_hasOutput()) return;
+#ifdef PLATFORM_MIYOOMINI
+    if (miyoo_fb_isActive() && !hal_display_isEnabled()) {
+        fbWasScreenOff = true;
+        textureFullUploadNeeded = true;
+        return;
+    }
+#endif
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
 
@@ -1229,21 +1298,8 @@ static void video_presentFrame(void) {
             video_showBar();
             SDL_SetClipRect(screen, NULL);
 
-            // NOTE: On Miyoo Mini, MMIYOO_UpdateTexture() is a zero-copy pointer store that
-            // ignores the rect parameter and always reads a full 640x480 frame starting from
-            // `pixels`! Always pass screen->pixels + NULL rect on Miyoo (while still enjoying
-            // the 90%+ RAM blit savings from our clipped appSurface->screen dirty-rect above!).
-#ifdef PLATFORM_MIYOOMINI
-            SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
-#else
-            const Uint8 *srcPtr = (const Uint8 *) screen->pixels +
-                                  uploadRect.y * screen->pitch +
-                                  uploadRect.x * screen->format->BytesPerPixel;
-            SDL_UpdateTexture(texture, &uploadRect, srcPtr, screen->pitch);
-#endif
-            SDL_RenderCopy(renderer, texture, NULL, NULL);
-            SDL_RenderPresent(renderer);
-            lastAnimPresentMs = SDL_GetTicks();
+            video_presentSurface(&uploadRect);
+            lastAnimPresentMs = nowMs;
         }
         prevOverlayDirty = curOverlayDirty;
         holdRingDirty = false;
@@ -1264,11 +1320,9 @@ static void video_presentFrame(void) {
         video_showBar();
     }
 
-    // Full-screen opaque 640x480 texture covers 100% of the viewport — skip redundant clear.
-    SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
-    SDL_RenderCopy(renderer, texture, NULL, NULL);
-    SDL_RenderPresent(renderer);
-    lastAnimPresentMs = SDL_GetTicks();
+    // Full-screen opaque 640x480 canvas covers 100% of the viewport — skip redundant clear.
+    video_presentSurface(NULL);
+    lastAnimPresentMs = nowMs;
     holdRingDirty = false;
     prevOverlayDirty = curOverlayDirty;
     // If a complex overlay/transition was active on this frame, ensure the next frame does a clean full upload
@@ -1292,7 +1346,13 @@ void video_applyToVideo(void) {
 }
 
 void video_refreshHud(void) {
-    if (!hal_display_isEnabled()) return;
+    if (!hal_display_isEnabled()) {
+#ifdef PLATFORM_MIYOOMINI
+        fbWasScreenOff = true;
+#endif
+        textureFullUploadNeeded = true;
+        return;
+    }
     uint32_t nowMs = SDL_GetTicks();
     video_syncHudState(nowMs);
     // If HUD animations are active, let the VSync-paced video_anim_tick() present cleanly on the next tick
@@ -1321,6 +1381,13 @@ bool video_anim_isActive(void) {
 
 bool video_anim_isAmbientActive(void) {
     return hal_display_isEnabled() && ui_anim_isAmbientActive(&animState);
+}
+
+int video_anim_ambientWaitMs(void) {
+    if (!hal_display_isEnabled() || !ui_anim_isAmbientActive(&animState)) {
+        return 0;
+    }
+    return (int) ui_anim_ambientWaitMs(&animState, SDL_GetTicks());
 }
 
 void video_anim_cancelFadeToBlack(void) {
@@ -1422,7 +1489,14 @@ void video_anim_captureFocusCard(int x, int y, int w, int h) {
         if (focusCardSurface != NULL) {
             SDL_FreeSurface(focusCardSurface);
         }
+#ifdef PLATFORM_MIYOOMINI
+        focusCardSurface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+        if (focusCardSurface != NULL) {
+            SDL_SetSurfaceBlendMode(focusCardSurface, SDL_BLENDMODE_NONE);
+        }
+#else
         focusCardSurface = SDL_CreateRGBSurface(0, w, h, 32, 0, 0, 0, 0);
+#endif
     }
     if (focusCardSurface == NULL) {
         focusCardValid = false;
@@ -1530,6 +1604,10 @@ void video_anim_setAmbientEq(bool enabled, int x, int y, int height) {
 
 void video_anim_tick(void) {
     if (!hal_display_isEnabled()) {
+#ifdef PLATFORM_MIYOOMINI
+        fbWasScreenOff = true;
+#endif
+        textureFullUploadNeeded = true;
         if (ui_anim_isActive(&animState) || ui_anim_isAmbientActive(&animState)) {
             video_anim_cancelAll();
         }
@@ -1574,7 +1652,7 @@ void video_displayImage(const char *dir, const char *name) {
     snprintf(imagePath, sizeof(imagePath), "%s%s", dir, name);
 
     SDL_Surface *image = video_loadAndCacheImage(imagePath);
-    SDL_FillRect(appSurface, NULL, 0);
+    SDL_FillRect(appSurface, NULL, SDL_MapRGB(appSurface->format, 0, 0, 0));
     if (image != NULL) {
         SDL_Rect dstRect = {(appSurface->w - image->w) / 2, (appSurface->h - image->h) / 2, 0, 0};
         SDL_BlitSurface(image, NULL, appSurface, &dstRect);
@@ -1607,10 +1685,11 @@ static void video_drawVersionOverlay(SDL_Surface *dst) {
 }
 
 void video_displayBootSplash(void) {
+    if (!video_hasOutput()) return;
     char imagePath[640];
     snprintf(imagePath, sizeof(imagePath), "%sbootScreen.png", video_systemResDir());
     SDL_Surface *bg = IMG_Load(imagePath);
-    SDL_FillRect(screen, NULL, 0);
+    SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 0, 0));
     if (bg != NULL) {
         SDL_BlitSurface(bg, NULL, screen, NULL);
         SDL_FreeSurface(bg);
@@ -1620,10 +1699,10 @@ void video_displayBootSplash(void) {
         SDL_BlitSurface(screen, NULL, appSurface, NULL);
     }
     textureFullUploadNeeded = true;
-    SDL_RenderClear(renderer);
-    SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
-    SDL_RenderCopy(renderer, texture, NULL, NULL);
-    SDL_RenderPresent(renderer);
+    if (!miyoo_fb_isActive() && renderer != NULL) {
+        SDL_RenderClear(renderer);
+    }
+    video_presentSurface(NULL);
 }
 
 static void video_touchOffOrderDone(void) {
@@ -1636,10 +1715,8 @@ static void video_touchOffOrderDone(void) {
 }
 
 static void video_presentFullDirect(void) {
-    if (screen == NULL || renderer == NULL || texture == NULL) return;
-    SDL_UpdateTexture(texture, NULL, screen->pixels, screen->pitch);
-    SDL_RenderCopy(renderer, texture, NULL, NULL);
-    SDL_RenderPresent(renderer);
+    if (!video_hasOutput()) return;
+    video_presentSurface(NULL);
 }
 
 void video_displayGoodnight(bool lowBattery) {
@@ -1648,11 +1725,14 @@ void video_displayGoodnight(bool lowBattery) {
         video_touchOffOrderDone();
         return;
     }
-    if (screen == NULL || appSurface == NULL || renderer == NULL || texture == NULL) {
+    if (!video_hasOutput() || appSurface == NULL) {
         video_touchOffOrderDone();
         return;
     }
     if (lowBattery && !hal_display_isEnabled()) {
+#ifdef PLATFORM_MIYOOMINI
+        fbWasScreenOff = true;
+#endif
         hal_display_setScreen(true);
     }
 
@@ -1666,7 +1746,7 @@ void video_displayGoodnight(bool lowBattery) {
     snprintf(imagePath, sizeof(imagePath), "%s%s", video_systemResDir(),
              lowBattery ? "lowBat.png" : "Screen_Off.png");
     SDL_Surface *endImg = IMG_Load(imagePath);
-    SDL_FillRect(appSurface, NULL, 0);
+    SDL_FillRect(appSurface, NULL, SDL_MapRGB(appSurface->format, 0, 0, 0));
     if (endImg != NULL) {
         SDL_Rect dstRect = {(appSurface->w - endImg->w) / 2, (appSurface->h - endImg->h) / 2, 0, 0};
         SDL_BlitSurface(endImg, NULL, appSurface, &dstRect);
@@ -1681,7 +1761,8 @@ void video_displayGoodnight(bool lowBattery) {
         uint32_t crossMs = lowBattery ? 200u : 300u;
         uint32_t t0 = SDL_GetTicks();
         while (true) {
-            uint32_t elapsed = SDL_GetTicks() - t0;
+            uint32_t fStart = SDL_GetTicks();
+            uint32_t elapsed = fStart - t0;
             float p = (elapsed >= crossMs) ? 1.0f : ui_anim_easeOutCubic((float) elapsed / (float) crossMs);
             SDL_BlitSurface(prevFrameSurface, NULL, screen, NULL);
             SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_BLEND);
@@ -1691,7 +1772,8 @@ void video_displayGoodnight(bool lowBattery) {
             SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_NONE);
             video_presentFullDirect();
             if (elapsed >= crossMs) break;
-            SDL_Delay(14);
+            uint32_t fSpent = SDL_GetTicks() - fStart;
+            if (fSpent < 14u) SDL_Delay(14u - fSpent);
         }
 
         // 2. Cozy brief hold (lets kid see goodbye screen while audio finishes 250ms smooth fade-out)
@@ -1701,13 +1783,15 @@ void video_displayGoodnight(bool lowBattery) {
         uint32_t fadeMs = 240u;
         t0 = SDL_GetTicks();
         while (true) {
-            uint32_t elapsed = SDL_GetTicks() - t0;
+            uint32_t fStart = SDL_GetTicks();
+            uint32_t elapsed = fStart - t0;
             float p = (elapsed >= fadeMs) ? 1.0f : ui_anim_easeOutCubic((float) elapsed / (float) fadeMs);
             SDL_BlitSurface(appSurface, NULL, screen, NULL);
             video_blendDimRect(screen, 0, 0, screen->w, screen->h, video_clampAlpha(255.0f * p));
             video_presentFullDirect();
             if (elapsed >= fadeMs) break;
-            SDL_Delay(14);
+            uint32_t fSpent = SDL_GetTicks() - fStart;
+            if (fSpent < 14u) SDL_Delay(14u - fSpent);
         }
     } else {
         SDL_BlitSurface(appSurface, NULL, screen, NULL);
@@ -1715,7 +1799,7 @@ void video_displayGoodnight(bool lowBattery) {
         SDL_Delay(lowBattery ? 900u : 350u);
     }
 
-    SDL_FillRect(screen, NULL, 0);
+    SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 0, 0));
     video_presentFullDirect();
     textureFullUploadNeeded = true;
     video_touchOffOrderDone();
@@ -1725,7 +1809,16 @@ SDL_Surface *video_createAppSnapshot(void) {
     if (appSurface == NULL) {
         return NULL;
     }
+#ifdef PLATFORM_MIYOOMINI
+    SDL_Surface *snap = SDL_CreateRGBSurfaceWithFormat(0, appSurface->w, appSurface->h, 32,
+                                                       appSurface->format->format);
+    if (snap != NULL) {
+        SDL_SetSurfaceBlendMode(snap, SDL_BLENDMODE_NONE);
+    }
+    return snap;
+#else
     return SDL_CreateRGBSurface(0, appSurface->w, appSurface->h, 32, 0, 0, 0, 0);
+#endif
 }
 
 void video_captureAppSurface(SDL_Surface *dst) {
@@ -1741,26 +1834,70 @@ void video_restoreAppSurface(SDL_Surface *src) {
 }
 
 void video_initCore(void) {
-    SDL_Init(SDL_INIT_VIDEO);
+    bool useDirectFb = false;
 #ifdef PLATFORM_MIYOOMINI
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    // Direct /dev/fb0 NEON double-buffered presenter bypasses SDL_INIT_VIDEO completely,
+    // eliminating libSDL2.so's usleep(1) video_handler thread and redundant input poller (0 Hz idle video wakeups!).
+    useDirectFb = miyoo_fb_init();
 #endif
-    IMG_Init(IMG_INIT_PNG);
-    TTF_Init();
 
-    window = SDL_CreateWindow("TelmiOS Unleashed", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                              hal_display_width(), hal_display_height(), SDL_WINDOW_SHOWN);
-    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (renderer == NULL) {
-        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    if (useDirectFb) {
+        SDL_Init(0);
+        IMG_Init(IMG_INIT_PNG);
+        TTF_Init();
+        window = NULL;
+        renderer = NULL;
+        texture = NULL;
+    } else {
+        SDL_Init(SDL_INIT_VIDEO);
+#ifdef PLATFORM_MIYOOMINI
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#endif
+        IMG_Init(IMG_INIT_PNG);
+        TTF_Init();
+
+        window = SDL_CreateWindow("TelmiOS Unleashed", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                  hal_display_width(), hal_display_height(), SDL_WINDOW_SHOWN);
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (renderer == NULL) {
+            renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+        }
     }
+
+#ifdef PLATFORM_MIYOOMINI
+    // Explicit ARGB8888 (little-endian 0xAARRGGBB = [B,G,R,A]) matching /dev/fb0 & E_MI_GFX_FMT_ARGB8888.
+    // All offscreen canvases share ARGB8888 + SDL_BLENDMODE_NONE for fast memcpy blits.
+    screen = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_ARGB8888);
+    appSurface = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_ARGB8888);
+    prevFrameSurface = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_ARGB8888);
+    focusBackdropSurface = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_ARGB8888);
+    dimOverlaySurface = SDL_CreateRGBSurfaceWithFormat(0, 640, 480, 32, SDL_PIXELFORMAT_RGB888);
+    if (screen != NULL) SDL_SetSurfaceBlendMode(screen, SDL_BLENDMODE_NONE);
+    if (appSurface != NULL) SDL_SetSurfaceBlendMode(appSurface, SDL_BLENDMODE_NONE);
+    if (prevFrameSurface != NULL) SDL_SetSurfaceBlendMode(prevFrameSurface, SDL_BLENDMODE_NONE);
+    if (focusBackdropSurface != NULL) SDL_SetSurfaceBlendMode(focusBackdropSurface, SDL_BLENDMODE_NONE);
+    fbWasScreenOff = false;
+#else
     screen = SDL_CreateRGBSurface(0, 640, 480, 32, 0, 0, 0, 0);
     appSurface = SDL_CreateRGBSurface(0, screen->w, screen->h, 32, 0, 0, 0, 0);
     prevFrameSurface = SDL_CreateRGBSurface(0, screen->w, screen->h, 32, 0, 0, 0, 0);
     focusBackdropSurface = SDL_CreateRGBSurface(0, screen->w, screen->h, 32, 0, 0, 0, 0);
     dimOverlaySurface = SDL_CreateRGBSurface(0, screen->w, screen->h, 32, 0, 0, 0, 0);
+#endif
+    if (screen != NULL) {
+        SDL_FillRect(screen, NULL, SDL_MapRGB(screen->format, 0, 0, 0));
+    }
+    if (appSurface != NULL) {
+        SDL_FillRect(appSurface, NULL, SDL_MapRGB(appSurface->format, 0, 0, 0));
+    }
+    if (prevFrameSurface != NULL) {
+        SDL_FillRect(prevFrameSurface, NULL, SDL_MapRGB(prevFrameSurface->format, 0, 0, 0));
+    }
+    if (focusBackdropSurface != NULL) {
+        SDL_FillRect(focusBackdropSurface, NULL, SDL_MapRGB(focusBackdropSurface->format, 0, 0, 0));
+    }
     if (dimOverlaySurface != NULL) {
         SDL_FillRect(dimOverlaySurface, NULL, SDL_MapRGB(dimOverlaySurface->format, 0, 0, 0));
         SDL_SetSurfaceBlendMode(dimOverlaySurface, SDL_BLENDMODE_BLEND);
@@ -1770,11 +1907,13 @@ void video_initCore(void) {
     prevOverlayDirty.x = prevOverlayDirty.y = prevOverlayDirty.w = prevOverlayDirty.h = 0;
     lastDrawnBatteryPct = -999;
 
+    if (!useDirectFb && renderer != NULL && screen != NULL) {
 #ifdef PLATFORM_MIYOOMINI
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
+        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
 #else
-    texture = SDL_CreateTexture(renderer, screen->format->format, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
+        texture = SDL_CreateTexture(renderer, screen->format->format, SDL_TEXTUREACCESS_STREAMING, screen->w, screen->h);
 #endif
+    }
 
     // Open ONLY fontBold18 before presenting Frame 0 bootScreen.png (~150ms faster first frame!)
     char boldFont[640];
@@ -1833,14 +1972,18 @@ void video_audio_quit(void) {
         videoRemainingInitialized = false;
     }
 
-    if (dimOverlaySurface) SDL_FreeSurface(dimOverlaySurface);
-    if (focusCardSurface) SDL_FreeSurface(focusCardSurface);
-    if (focusBackdropSurface) SDL_FreeSurface(focusBackdropSurface);
-    if (prevFrameSurface) SDL_FreeSurface(prevFrameSurface);
-    if (appSurface) SDL_FreeSurface(appSurface);
-    if (screen) SDL_FreeSurface(screen);
-    if (texture) SDL_DestroyTexture(texture);
-    if (renderer) SDL_DestroyRenderer(renderer);
-    if (window) SDL_DestroyWindow(window);
+    if (dimOverlaySurface) { SDL_FreeSurface(dimOverlaySurface); dimOverlaySurface = NULL; }
+    if (focusCardSurface) { SDL_FreeSurface(focusCardSurface); focusCardSurface = NULL; }
+    if (focusBackdropSurface) { SDL_FreeSurface(focusBackdropSurface); focusBackdropSurface = NULL; }
+    if (prevFrameSurface) { SDL_FreeSurface(prevFrameSurface); prevFrameSurface = NULL; }
+    if (appSurface) { SDL_FreeSurface(appSurface); appSurface = NULL; }
+    if (screen) { SDL_FreeSurface(screen); screen = NULL; }
+    if (texture) { SDL_DestroyTexture(texture); texture = NULL; }
+    if (renderer) { SDL_DestroyRenderer(renderer); renderer = NULL; }
+    if (window) { SDL_DestroyWindow(window); window = NULL; }
+#ifdef PLATFORM_MIYOOMINI
+    miyoo_fb_quit();
+#endif
+    IMG_Quit();
     SDL_Quit();
 }
