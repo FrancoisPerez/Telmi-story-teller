@@ -1939,7 +1939,6 @@ void video_initRemaining(void) {
     fontRegular18 = TTF_OpenFont(regFont, 18);
     fontRegular16 = TTF_OpenFont(regFont, 16);
 
-    SDL_InitSubSystem(SDL_INIT_AUDIO);
     mp3_reader_init();
 }
 

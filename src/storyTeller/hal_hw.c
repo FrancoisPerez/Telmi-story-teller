@@ -296,23 +296,25 @@ bool hal_input_poll(int timeoutMs, HalKeyEvent *outEvent) {
     }
     outEvent->action = HAL_KEY_NONE;
     outEvent->button = HAL_BTN_NONE;
-    if (poll(hal_pollFds, 1, timeoutMs) <= 0) {
-        return false;
+    int waitMs = timeoutMs;
+    while (poll(hal_pollFds, 1, waitMs) > 0) {
+        waitMs = 0;
+        struct input_event ev;
+        if (read(hal_inputFd, &ev, sizeof(ev)) != (ssize_t) sizeof(ev)) {
+            return false;
+        }
+        if (ev.type != EV_KEY || (ev.value != 0 && ev.value != 1)) {
+            continue;
+        }
+        HalButton btn = hal_mapHwCode(ev.code);
+        if (btn == HAL_BTN_NONE) {
+            continue;
+        }
+        outEvent->action = (ev.value == 1) ? HAL_KEY_PRESSED : HAL_KEY_RELEASED;
+        outEvent->button = btn;
+        return true;
     }
-    struct input_event ev;
-    if (read(hal_inputFd, &ev, sizeof(ev)) != (ssize_t) sizeof(ev)) {
-        return false;
-    }
-    if (ev.type != EV_KEY || (ev.value != 0 && ev.value != 1)) {
-        return false;
-    }
-    HalButton btn = hal_mapHwCode(ev.code);
-    if (btn == HAL_BTN_NONE) {
-        return false;
-    }
-    outEvent->action = (ev.value == 1) ? HAL_KEY_PRESSED : HAL_KEY_RELEASED;
-    outEvent->button = btn;
-    return true;
+    return false;
 }
 
 #else
