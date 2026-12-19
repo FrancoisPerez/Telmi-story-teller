@@ -5,7 +5,11 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "system.h"
 #include "utils/file.h"
@@ -17,25 +21,40 @@
 static int DISPLAY_WIDTH = 640;
 static int DISPLAY_HEIGHT = 480;
 
-static uint32_t *fb_addr;
-static int fb_fd;
-static uint8_t *fbofs;
+static uint32_t *fb_addr = NULL;
+static int fb_fd = -1;
+static uint8_t *fbofs = NULL;
 static struct fb_fix_screeninfo finfo;
 static struct fb_var_screeninfo vinfo;
-static uint32_t stride, bpp;
-static uint8_t *savebuf;
+static uint32_t stride = 0, bpp = 0;
+static uint8_t *savebuf = NULL;
 static bool display_enabled = true;
 
 void display_init(void) {
     // Open and mmap FB
-    fb_fd = open("/dev/fb0", O_RDWR);
+    if (fb_fd < 0) {
+        fb_fd = open("/dev/fb0", O_RDWR);
+    }
 
-    ioctl(fb_fd, FBIOGET_FSCREENINFO, &finfo);
-    fb_addr = (uint32_t *) mmap(0, finfo.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+    if (fb_fd >= 0) {
+        if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &finfo) == 0 && finfo.smem_len > 0) {
+            void *mapped = mmap(0, finfo.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+            if (mapped != MAP_FAILED) {
+                fb_addr = (uint32_t *) mapped;
+            } else {
+                fb_addr = NULL;
+            }
+        }
 
-    ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo);
-    DISPLAY_WIDTH = vinfo.xres;
-    DISPLAY_HEIGHT = vinfo.yres;
+        if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
+            vinfo.xres > 0 && vinfo.yres > 0) {
+            DISPLAY_WIDTH = (int) vinfo.xres;
+            DISPLAY_HEIGHT = (int) vinfo.yres;
+        }
+    }
+
+    // Initialize responsive screen-ON DVFS profile (ondemand, min..~1.0GHz)
+    system_cpu_initPerformanceProfile();
 }
 
 //
@@ -46,7 +65,11 @@ void display_getResolution(void) {
     if (file == NULL) {
         return;
     }
-    fscanf(file, "%dx%d", &DISPLAY_WIDTH, &DISPLAY_HEIGHT);
+    int w = 0, h = 0;
+    if (fscanf(file, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+        DISPLAY_WIDTH = w;
+        DISPLAY_HEIGHT = h;
+    }
     fclose(file);
 }
 
@@ -54,23 +77,34 @@ void display_getResolution(void) {
 //    Save/Clear Display area
 //
 void display_save(void) {
-    if (savebuf || fb_addr == NULL) {
+    if (savebuf != NULL || fb_addr == NULL || fb_fd < 0) {
         return;
     }
 
     stride = finfo.line_length;
-    ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo);
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0) {
+        return;
+    }
     bpp = vinfo.bits_per_pixel / 8; // byte per pixel
-    fbofs = (uint8_t *) fb_addr + (vinfo.yoffset * stride);
+    if (bpp == 0 || stride < (uint32_t) DISPLAY_WIDTH * bpp) {
+        return;
+    }
+    size_t yoff_bytes = (size_t) vinfo.yoffset * (size_t) stride;
+    size_t frame_span = (size_t) DISPLAY_HEIGHT * (size_t) stride;
+    if (yoff_bytes + frame_span > (size_t) finfo.smem_len) {
+        return;
+    }
+    fbofs = (uint8_t *) fb_addr + yoff_bytes;
 
     // Save display area and clear
-    if ((savebuf = (uint8_t *) malloc(DISPLAY_WIDTH * bpp * DISPLAY_HEIGHT))) {
-        uint32_t i, ofss, ofsd;
-        ofss = ofsd = 0;
-        for (i = DISPLAY_HEIGHT; i > 0;
-             i--, ofss += stride, ofsd += DISPLAY_WIDTH * bpp) {
-            memcpy(savebuf + ofsd, fbofs + ofss, DISPLAY_WIDTH * bpp);
-            memset(fbofs + ofss, 0, DISPLAY_WIDTH * bpp);
+    size_t row_bytes = (size_t) DISPLAY_WIDTH * (size_t) bpp;
+    if ((savebuf = (uint8_t *) malloc(row_bytes * (size_t) DISPLAY_HEIGHT))) {
+        uint32_t i;
+        size_t ofss = 0, ofsd = 0;
+        for (i = (uint32_t) DISPLAY_HEIGHT; i > 0;
+             i--, ofss += stride, ofsd += row_bytes) {
+            memcpy(savebuf + ofsd, fbofs + ofss, row_bytes);
+            memset(fbofs + ofss, 0, row_bytes);
         }
     }
 }
@@ -80,12 +114,13 @@ void display_save(void) {
 //
 void display_restore(void) {
     // Restore display area
-    if (savebuf && fb_addr != NULL) {
-        uint32_t i, ofss, ofsd;
-        ofss = ofsd = 0;
-        for (i = DISPLAY_HEIGHT; i > 0;
-             i--, ofsd += stride, ofss += DISPLAY_WIDTH * bpp) {
-            memcpy(fbofs + ofsd, savebuf + ofss, DISPLAY_WIDTH * bpp);
+    if (savebuf != NULL && fb_addr != NULL && fbofs != NULL) {
+        size_t row_bytes = (size_t) DISPLAY_WIDTH * (size_t) bpp;
+        uint32_t i;
+        size_t ofss = 0, ofsd = 0;
+        for (i = (uint32_t) DISPLAY_HEIGHT; i > 0;
+             i--, ofsd += stride, ofss += row_bytes) {
+            memcpy(fbofs + ofsd, savebuf + ofss, row_bytes);
         }
         free(savebuf);
         savebuf = NULL;
@@ -93,14 +128,20 @@ void display_restore(void) {
 }
 
 void display_reset(void) {
-    ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo);
-    vinfo.yoffset = 0;
-    memset(fb_addr, 0, finfo.smem_len);
-    ioctl(fb_fd, FBIOPUT_VSCREENINFO, &vinfo);
+    if (fb_fd < 0 || fb_addr == NULL) {
+        return;
+    }
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0) {
+        vinfo.yoffset = 0;
+        memset(fb_addr, 0, finfo.smem_len);
+        ioctl(fb_fd, FBIOPUT_VSCREENINFO, &vinfo);
+    }
 }
 
 //
 //    Screen On/Off
+//    Note: FBIOBLANK is intentionally NOT used on SSD202D mstar_fb;
+//    gpio4 + pwm0/enable + display_save/restore + DVFS powersave are verified safe on 283/354/285.
 //
 void display_setScreen(bool enabled) {
     if (display_enabled == enabled) {
@@ -141,24 +182,27 @@ void display_toggle(void) { display_setScreen(!display_enabled); }
 void display_setBrightnessRaw(uint32_t value) {
     FILE *fp;
     file_put_sync(fp, PWM_DIR "pwm0/duty_cycle", "%u", value);
-    printf_debug("Raw brightness: %d\n", value);
+    printf_debug("Raw brightness: %u\n", value);
 }
 
 // Set display brightness (0 - 10)
 void display_setBrightness(uint32_t value) {
-    // Linear curve
-    // int value_raw = (value == 0) ? 3 : (value * 10);
-
     // Exponential curve
-    int value_raw = round(3.0 * exp(0.350656 * value));
+    int value_raw = (int) round(3.0 * exp(0.350656 * (double) value));
+    if (value_raw < 0) {
+        value_raw = 0;
+    }
 
-    display_setBrightnessRaw(value_raw);
+    display_setBrightnessRaw((uint32_t) value_raw);
 }
 
 //
 //    Draw frame, fixed 640x480x32bpp for now
 //
 void display_drawFrame(uint32_t color) {
+    if (fb_addr == NULL) {
+        return;
+    }
     uint32_t *ofs = fb_addr;
     uint32_t i;
     for (i = 0; i < 640; i++) {
@@ -188,6 +232,9 @@ void display_drawFrame(uint32_t color) {
 //
 void display_drawBatteryIcon(uint32_t color, int x, int y, int level,
                              uint32_t fillColor) {
+    if (fb_addr == NULL) {
+        return;
+    }
     uint32_t *ofs = fb_addr;
     int i, j;
 
@@ -218,12 +265,18 @@ void display_drawBatteryIcon(uint32_t color, int x, int y, int level,
 }
 
 void display_free(void) {
-    if (savebuf)
+    if (savebuf != NULL) {
         free(savebuf);
-    if (fb_addr)
+        savebuf = NULL;
+    }
+    if (fb_addr != NULL && fb_addr != MAP_FAILED) {
         munmap(fb_addr, finfo.smem_len);
-    if (fb_fd > 0)
+        fb_addr = NULL;
+    }
+    if (fb_fd >= 0) {
         close(fb_fd);
+        fb_fd = -1;
+    }
 }
 
 #endif // DISPLAY_H__

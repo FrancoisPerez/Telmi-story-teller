@@ -17,7 +17,10 @@
 #include "shmvar/shmvar.h"
 #endif
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "system/battery.h"
+#pragma GCC diagnostic pop
 #include "system/display.h"
 #include "system/system.h"
 #include "utils/config.h"
@@ -25,7 +28,8 @@
 #include "utils/flags.h"
 #include "utils/log.h"
 
-#define CHECK_BATTERY_TIMEOUT_S 15 // s - check battery percentage every 15s
+#define CHECK_BATTERY_TIMEOUT_S 30 // s - normal on-battery poll interval
+#define CHECK_BATTERY_FAST_S 5     // s - fast poll while charging or low-battery warning
 
 // for reading battery
 #define SARADC_IOC_MAGIC 'a'
@@ -37,15 +41,17 @@ typedef struct {
 } SAR_ADC_CONFIG_READ;
 
 static bool adcthread_active = false;
+static bool batmon_display_initialized = false;
 static pthread_t adc_pt;
 static bool quit = false;
-static int sar_fd, adc_value_g;
+static int sar_fd = -1;
+static int adc_value_g = 0;
 static bool is_suspended = false;
 
 static void sigHandler(int sig);
 void cleanup(void);
+void saveAxpResult(int percentage, int voltage_mv, int charging);
 void saveFakeAxpResult(int current_percentage);
-bool isCharging(void);
 int updateADCValue(int);
 int getBatPercMMP(void);
 int batteryPercentage(int);

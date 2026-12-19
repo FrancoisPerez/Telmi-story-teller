@@ -137,11 +137,11 @@ launch_storyteller() {
     log "\n:: Launch Story Teller"
     cd $sysdir
     if [ -f "$sysdir/config/.logging" ]; then
-        LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller >> "$sysdir/logs/StoryTeller.log" 2>&1
+        storyTeller >> "$sysdir/logs/StoryTeller.log" 2>&1
         rc=$?
         log "storyTeller exited with code $rc"
     else
-        LD_PRELOAD="$sysdir/lib/libpadsp.so" storyTeller
+        storyTeller
     fi
     sync
 }

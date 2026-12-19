@@ -6,6 +6,9 @@
 
 int main(int argc, char *argv[])
 {
+    (void)argc;
+    (void)argv;
+
     getDeviceModel();
     FILE *fp;
     int old_percentage = -1, current_percentage = -1, warn_at = 15;
@@ -16,7 +19,8 @@ int main(int argc, char *argv[])
     signal(SIGSTOP, sigHandler);
     signal(SIGCONT, sigHandler);
 
-    display_init();
+    // Do NOT open/mmap /dev/fb0 up front; batmon initializes display lazily
+    // only if batteryWarning_show() is actually triggered.
 
     int ticks = CHECK_BATTERY_TIMEOUT_S;
     bool is_charging = false;
@@ -32,6 +36,7 @@ int main(int argc, char *argv[])
                     saveFakeAxpResult(current_percentage);
                 }
                 is_charging = true;
+                ticks = 0;
             }
         }
         else if (is_charging) {
@@ -44,13 +49,21 @@ int main(int argc, char *argv[])
             else if (HAS_AXP()) {
                 current_percentage = getBatPercMMP();
             }
+            ticks = 0;
             printf_debug(
                 "charging stopped: suspended = %d, perc = %d, warn = %d\n",
                 is_suspended, current_percentage, warn_at);
         }
 
+        bool low_battery = (!is_charging && current_percentage >= 0 &&
+                            current_percentage <= warn_at) ||
+                           adcthread_active;
+        int poll_interval_s = (is_charging || low_battery)
+                                  ? CHECK_BATTERY_FAST_S
+                                  : CHECK_BATTERY_TIMEOUT_S;
+
         if (!is_suspended) {
-            if (ticks >= CHECK_BATTERY_TIMEOUT_S) {
+            if (ticks >= poll_interval_s) {
                 if (DEVICE_ID == MIYOO283) {
                     adc_value_g = updateADCValue(adc_value_g);
                     current_percentage = batteryPercentage(adc_value_g);
@@ -62,6 +75,14 @@ int main(int argc, char *argv[])
                     "battery check: suspended = %d, perc = %d, warn = %d\n",
                     is_suspended, current_percentage, warn_at);
                 ticks = 0;
+
+                // Re-evaluate low-battery state with the freshly read percentage
+                low_battery = (!is_charging && current_percentage >= 0 &&
+                               current_percentage <= warn_at) ||
+                              adcthread_active;
+                poll_interval_s = (is_charging || low_battery)
+                                      ? CHECK_BATTERY_FAST_S
+                                      : CHECK_BATTERY_TIMEOUT_S;
             }
 
             if (current_percentage != old_percentage) {
@@ -78,8 +99,9 @@ int main(int argc, char *argv[])
         else {
             ticks = 0;
         }
-        ticks += 5;
-        sleep(5);
+
+        ticks += poll_interval_s;
+        sleep((unsigned int)poll_interval_s);
     }
 
     return EXIT_SUCCESS;
@@ -109,20 +131,34 @@ static void sigHandler(int sig)
 
 void cleanup(void)
 {
+    batteryWarning_hide();
     remove("/tmp/percBat");
-    display_free();
-    close(sar_fd);
+    if (batmon_display_initialized) {
+        display_free();
+        batmon_display_initialized = false;
+    }
+    if (sar_fd >= 0) {
+        close(sar_fd);
+        sar_fd = -1;
+    }
 }
 
-void saveFakeAxpResult(int current_percentage)
+void saveAxpResult(int percentage, int voltage_mv, int charging)
 {
-    FILE *fp;
-    if ((fp = fopen("/tmp/.axp_result", "w+"))) {
-        fprintf(fp, "{\"battery\":%d, \"voltage\":%d, \"charging\":%d}", current_percentage, adc_value_g, current_percentage == 500 ? 3 : 0);
+    FILE *fp = fopen("/tmp/.axp_result", "w+");
+    if (fp != NULL) {
+        fprintf(fp, "{\"battery\":%d, \"voltage\":%d, \"charging\":%d}",
+                percentage, voltage_mv, charging);
         fflush(fp);
         fsync(fileno(fp));
         fclose(fp);
     }
+}
+
+void saveFakeAxpResult(int current_percentage)
+{
+    saveAxpResult(current_percentage, adc_value_g,
+                  current_percentage == 500 ? 3 : 0);
 }
 
 int updateADCValue(int value)
@@ -130,9 +166,14 @@ int updateADCValue(int value)
     if (battery_isCharging())
         return 100;
 
-    if (!sar_fd) {
+    if (sar_fd < 0) {
         sar_fd = open("/dev/sar", O_WRONLY);
-        ioctl(sar_fd, IOCTL_SAR_INIT, NULL);
+        if (sar_fd >= 0) {
+            ioctl(sar_fd, IOCTL_SAR_INIT, NULL);
+        }
+    }
+    if (sar_fd < 0) {
+        return value;
     }
 
     static SAR_ADC_CONFIG_READ adcConfig;
@@ -148,18 +189,45 @@ int updateADCValue(int value)
     return value;
 }
 
-int getBatPercMMP()
+static int getBatPercMMP_fallback(void)
 {
     char buf[100] = "";
     int battery_number = 0;
 
-    system("cd /customer/app/ ; ./axp_test > /tmp/.axp_result");
+    int rc = system("cd /customer/app/ ; ./axp_test > /tmp/.axp_result");
+    (void)rc;
 
     FILE *fp;
     file_get(fp, "/tmp/.axp_result", CONTENT_STR, buf);
     sscanf(buf, "{\"battery\":%d, \"voltage\":%*d, \"charging\":%*d}", &battery_number);
 
     return battery_number;
+}
+
+int getBatPercMMP(void)
+{
+    // Direct AXP223 fuel-gauge I2C read (reg 0xB9: bit 7 = valid, bits 6:0 = 0..100%).
+    // Eliminates the 240x/hr fork+exec of ./axp_test on MIYOO354 and MIYOO285.
+    int raw_fg = axp_read(0xB9);
+    if (raw_fg >= 0 && (raw_fg & 0x80) != 0) {
+        int percentage = raw_fg & 0x7F;
+        if (percentage <= 100) {
+            int voltage_mv = 0;
+            int r78 = axp_read(0x78);
+            int r79 = axp_read(0x79);
+            if (r78 >= 0 && r79 >= 0) {
+                int raw12 = ((r78 << 4) | (r79 & 0x0F));
+                voltage_mv = (raw12 * 11) / 10;
+            }
+            int r00 = axp_read(0x00);
+            int charging = (r00 >= 0 && (r00 & 0x04) != 0) ? 3 : 0;
+            saveAxpResult(percentage, voltage_mv, charging);
+            return percentage;
+        }
+    }
+
+    // Automatic fallback to stock binary if I2C read fails or fuel gauge not yet valid
+    return getBatPercMMP_fallback();
 }
 
 int batteryPercentage(int value)
@@ -182,6 +250,7 @@ int batteryPercentage(int value)
 //
 static void *batteryWarning_thread(void *param)
 {
+    (void)param;
     while (1) {
         display_drawBatteryIcon(0x00FF0000, 15, 450, 10,
                                 0x00FF0000); // draw red battery icon
@@ -194,8 +263,15 @@ void batteryWarning_show(void)
 {
     if (adcthread_active)
         return;
-    pthread_create(&adc_pt, NULL, batteryWarning_thread, NULL);
-    adcthread_active = true;
+    if (!batmon_display_initialized) {
+        display_init();
+        batmon_display_initialized = true;
+    }
+    if (fb_addr == NULL || fb_addr == MAP_FAILED)
+        return;
+    if (pthread_create(&adc_pt, NULL, batteryWarning_thread, NULL) == 0) {
+        adcthread_active = true;
+    }
 }
 
 void batteryWarning_hide(void)
@@ -204,6 +280,8 @@ void batteryWarning_hide(void)
         return;
     pthread_cancel(adc_pt);
     pthread_join(adc_pt, NULL);
-    display_drawFrame(0); // erase red frame
+    if (batmon_display_initialized && fb_addr != NULL && fb_addr != MAP_FAILED) {
+        display_drawFrame(0); // erase red frame
+    }
     adcthread_active = false;
 }
