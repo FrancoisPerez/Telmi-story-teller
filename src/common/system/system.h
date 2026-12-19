@@ -29,8 +29,11 @@
 #define CPU_SCALING_AVAIL_FREQS CPU_DIR "scaling_available_frequencies"
 #define CPU1_ONLINE "/sys/devices/system/cpu/cpu1/online"
 
-// Target screen-ON DVFS ceiling (kHz): stays off the inefficient 1.2 GHz
-// high-voltage rail on SSD202D while keeping 60fps UI completely responsive.
+// Target screen-ON DVFS band (kHz):
+//   - Floor >= 600 MHz prevents SSD202D ondemand 400<->1000 MHz ramp jitter & audio pops on sound starts.
+//   - Ceiling <= 1000 MHz stays off the inefficient 1.2 GHz high-voltage rail while keeping 60fps UI snappy.
+//   - Screen-OFF powersave still clamps hard to cpuinfo_min_freq (400 MHz) + cpu1=0 for deep sleep!
+#define CPU_RESPONSIVE_MIN_KHZ 600000U
 #define CPU_RESPONSIVE_MAX_KHZ 1000000U
 
 #define system_powersave_on() system_powersave(true)
@@ -43,6 +46,7 @@ typedef struct {
     bool profile_initialized;
     uint32_t info_min_freq;
     uint32_t info_max_freq;
+    uint32_t profile_min_freq;
     uint32_t profile_max_freq;
     uint32_t saved_min_freq;
     uint32_t saved_max_freq;
@@ -220,6 +224,62 @@ static inline uint32_t system_cpu_selectResponsiveMaxFreq(uint32_t minFreq,
     return targetMaxKhz;
 }
 
+static inline uint32_t system_cpu_selectResponsiveMinFreq(uint32_t minFreq,
+                                                          uint32_t maxFreq,
+                                                          const char *availFreqs,
+                                                          uint32_t targetMinKhz)
+{
+    if (availFreqs != NULL && availFreqs[0] != '\0') {
+        uint32_t bestGeTarget = 0;
+        uint32_t highestValid = 0;
+        const char *p = availFreqs;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+                p++;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            char *end = NULL;
+            unsigned long v = strtoul(p, &end, 10);
+            if (end == p) {
+                while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+                    p++;
+                }
+                continue;
+            }
+            if (v > 0 && v <= 0xFFFFFFFFUL) {
+                uint32_t fv = (uint32_t)v;
+                if ((minFreq == 0 || fv >= minFreq) &&
+                    (maxFreq == 0 || fv <= maxFreq)) {
+                    if (fv > highestValid) {
+                        highestValid = fv;
+                    }
+                    if (fv >= targetMinKhz &&
+                        (bestGeTarget == 0 || fv < bestGeTarget)) {
+                        bestGeTarget = fv;
+                    }
+                }
+            }
+            p = end;
+        }
+        if (bestGeTarget > 0) {
+            return bestGeTarget;
+        }
+        if (highestValid > 0) {
+            return highestValid;
+        }
+    }
+
+    if (maxFreq > 0 && targetMinKhz > maxFreq) {
+        return maxFreq;
+    }
+    if (minFreq > targetMinKhz) {
+        return minFreq;
+    }
+    return targetMinKhz;
+}
+
 static inline bool system_cpu_hasGovernor(const char *gov, bool *availReadable)
 {
     char avail[256];
@@ -309,6 +369,8 @@ static inline void system_cpu_probe(void)
         system_cpu_dvfs.info_max_freq = max_f;
         system_cpu_dvfs.profile_max_freq = system_cpu_selectResponsiveMaxFreq(
             min_f, max_f, avail_freqs, CPU_RESPONSIVE_MAX_KHZ);
+        system_cpu_dvfs.profile_min_freq = system_cpu_selectResponsiveMinFreq(
+            min_f, system_cpu_dvfs.profile_max_freq, avail_freqs, CPU_RESPONSIVE_MIN_KHZ);
     }
 }
 
@@ -328,7 +390,8 @@ void system_shutdown(void)
 /**
  * @brief Initialize responsive screen-ON DVFS profile.
  *
- * Configures `ondemand` (with safe fallbacks), `scaling_min_freq = cpuinfo_min_freq`,
+ * Configures `ondemand` (with safe fallbacks), `scaling_min_freq >= 600000 kHz`
+ * (lowest available OPP >= 600 MHz, capped at responsive max to prevent 400 MHz audio pop jitter),
  * and `scaling_max_freq <= 1000000 kHz` (picked from available frequencies when present)
  * to keep 60fps UI snappy while avoiding the inefficient 1.2 GHz high-voltage rail.
  */
@@ -344,15 +407,24 @@ static inline void system_cpu_initPerformanceProfile(void)
         system_sysfsWriteStr(CPU1_ONLINE, "1");
     }
 
-    uint32_t min_f = system_cpu_dvfs.info_min_freq;
+    uint32_t info_min = system_cpu_dvfs.info_min_freq;
+    uint32_t target_min = system_cpu_dvfs.profile_min_freq;
     uint32_t target_max = system_cpu_dvfs.profile_max_freq;
+    if (target_min == 0 || target_min > target_max) {
+        target_min = info_min;
+    }
+    uint32_t applied_min = target_min;
     uint32_t applied_max = target_max;
 
     uint32_t cur_max = 0;
     system_sysfsReadUint(CPU_SCALING_MAX_FREQ, &cur_max);
 
-    if (cur_max == 0 || min_f <= cur_max) {
-        system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, min_f);
+    if (cur_max == 0 || target_min <= cur_max) {
+        if (!system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, target_min)) {
+            if (target_min != info_min && system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, info_min)) {
+                applied_min = info_min;
+            }
+        }
         if (!system_sysfsWriteUint(CPU_SCALING_MAX_FREQ, target_max)) {
             if (target_max != system_cpu_dvfs.info_max_freq &&
                 system_sysfsWriteUint(CPU_SCALING_MAX_FREQ, system_cpu_dvfs.info_max_freq)) {
@@ -366,7 +438,11 @@ static inline void system_cpu_initPerformanceProfile(void)
                 applied_max = system_cpu_dvfs.info_max_freq;
             }
         }
-        system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, min_f);
+        if (!system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, target_min)) {
+            if (target_min != info_min && system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, info_min)) {
+                applied_min = info_min;
+            }
+        }
     }
 
     if (!system_cpu_trySetGovernor("ondemand")) {
@@ -375,6 +451,7 @@ static inline void system_cpu_initPerformanceProfile(void)
         }
     }
 
+    system_cpu_dvfs.profile_min_freq = applied_min;
     system_cpu_dvfs.profile_max_freq = applied_max;
     system_cpu_dvfs.profile_initialized = true;
     system_cpu_dvfs.powersave_active = false;
@@ -451,11 +528,18 @@ void system_powersave(bool enabled)
                                   : system_cpu_dvfs.info_max_freq;
             }
 
+            uint32_t floor_min =
+                (system_cpu_dvfs.profile_initialized && system_cpu_dvfs.profile_min_freq >= min_f)
+                    ? system_cpu_dvfs.profile_min_freq
+                    : min_f;
+            if (restore_max > 0 && floor_min > restore_max) {
+                floor_min = (min_f <= restore_max) ? min_f : restore_max;
+            }
             uint32_t restore_min =
-                (system_cpu_dvfs.saved_min_freq >= min_f &&
+                (system_cpu_dvfs.saved_min_freq >= floor_min &&
                  (restore_max == 0 || system_cpu_dvfs.saved_min_freq <= restore_max))
                     ? system_cpu_dvfs.saved_min_freq
-                    : min_f;
+                    : floor_min;
 
             // Raise max first so restoring min never fails with EINVAL
             if (restore_max > 0) {
@@ -486,7 +570,10 @@ void system_powersave(bool enabled)
             }
 
             if (restore_min > 0) {
-                system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, restore_min);
+                if (!system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, restore_min) &&
+                    restore_min != min_f) {
+                    system_sysfsWriteUint(CPU_SCALING_MIN_FREQ, min_f);
+                }
             }
         }
 

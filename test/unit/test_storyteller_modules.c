@@ -862,6 +862,22 @@ static void test_system_dvfs(void) {
                400000, 800000, NULL, 1000000) == 800000);
     assert(system_cpu_selectResponsiveMaxFreq(
                1200000, 1400000, "1200000 1400000", 1000000) == 1200000);
+
+    // Responsive screen-ON min frequency floor (>= 600 MHz, capped at responsive max; screen-OFF still uses info_min)
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 1000000, "400000 600000 800000 1000000 1200000", 600000) == 600000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 1000000, "1200000 1000000 800000 600000 400000", 600000) == 600000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 1000000, "400000 500000 720000 1000000", 600000) == 720000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 500000, "400000 500000", 600000) == 500000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 1000000, "", 600000) == 600000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               800000, 1000000, NULL, 600000) == 800000);
+    assert(system_cpu_selectResponsiveMinFreq(
+               400000, 500000, NULL, 600000) == 500000);
 }
 
 int main(void) {
