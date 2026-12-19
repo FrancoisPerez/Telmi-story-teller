@@ -156,6 +156,8 @@ test-unit:
 		$(SRC_DIR)/storyTeller/battery_guard.c \
 		$(SRC_DIR)/storyTeller/app_parameters.c \
 		$(SRC_DIR)/storyTeller/ui_anim.c \
+		$(SRC_DIR)/storyTeller/miyoo_fb.c \
+		$(SRC_DIR)/storyTeller/power_telemetry.c \
 		-c
 	@mv -f *.o $(BUILD_TEST_DIR)/
 	gcc -std=gnu18 -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \

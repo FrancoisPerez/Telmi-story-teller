@@ -8,6 +8,7 @@
 #include "app_state.h"
 #include "hal_hw.h"
 #include "mp3_reader.h"
+#include "power_telemetry.h"
 #include "sdl_helper.h"
 #include "stories_reader.h"
 #include "time_util.h"
@@ -40,6 +41,7 @@ int main(int argc, char *argv[]) {
     hal_settings_setVolume(parameters_getAudioVolumeValidation(parameters_getAudioVolumeStartup()), true);
     hal_settings_setBrightness(parameters_getScreenBrightnessStartup(), true, false);
     autosleep_init(parameters_getScreenOnInactivityTime(), parameters_getScreenOffInactivityTime());
+    power_telemetry_init();
 
     app_init();
     hal_input_init();
@@ -52,6 +54,8 @@ int main(int argc, char *argv[]) {
     bool startHoldTriggered = false;
     unsigned long startHoldPressedMs = 0;
     bool isCriticalBatteryExit = false;
+    bool lastDisplayEnabled = hal_display_isEnabled();
+    audio_setEqMeterEnabled(lastDisplayEnabled);
 
     while (1) {
         if (app_battery_isCritical(parameters_getLowBatteryShutdownPercent())) {
@@ -117,9 +121,34 @@ int main(int argc, char *argv[]) {
             forceRefreshScreen = true;
         }
 
-        int pollTimeoutMs = (video_anim_isActive() || app_isSurpriseShuffling() || holdRingShown)
-                                ? 0
-                                : (hal_display_isEnabled() ? 20 : 50);
+        bool displayEnabled = hal_display_isEnabled();
+        if (displayEnabled != lastDisplayEnabled) {
+            lastDisplayEnabled = displayEnabled;
+            audio_setEqMeterEnabled(displayEnabled);
+        }
+        if (power_telemetry_isEnabled()) {
+            PowerPlayState playState = POWER_PLAY_IDLE;
+            if (audio_isPlaying()) {
+                playState = audio_isPaused() ? POWER_PLAY_PAUSED : POWER_PLAY_PLAYING;
+            }
+            power_telemetry_tick(displayEnabled, playState, app_battery_getPercentage());
+        }
+
+        int pollTimeoutMs;
+        if (video_anim_isActive() || app_isSurpriseShuffling() || holdRingShown) {
+            pollTimeoutMs = 0;
+        } else if (video_anim_isAmbientActive()) {
+            pollTimeoutMs = video_anim_ambientWaitMs();
+            if ((startPowerPressed || isMenuPressed || startHoldPressed) && pollTimeoutMs > 50) {
+                pollTimeoutMs = 50;
+            }
+        } else if (startPowerPressed || isMenuPressed || startHoldPressed) {
+            pollTimeoutMs = 50;
+        } else if (displayEnabled) {
+            pollTimeoutMs = 100;
+        } else {
+            pollTimeoutMs = 500;
+        }
         HalKeyEvent ev;
         if (hal_input_poll(pollTimeoutMs, &ev)) {
             if (ev.action == HAL_KEY_QUIT) {
@@ -291,6 +320,7 @@ int main(int argc, char *argv[]) {
 
 exit_loop:
     hal_input_quit();
+    power_telemetry_shutdown();
     audio_startShutdownFade(250);
     video_displayGoodnight(isCriticalBatteryExit);
     stories_shutdown();

@@ -478,7 +478,7 @@ static void stories_checkpointPlayback(bool force) {
     bool playingNight = (storiesNightModeEnabled && storiesNightModePlaying);
     if (!playingStory && !playingNight) return;
     long int now = get_time();
-    if (!force && (now - session.lastCheckpointTime) < 20) {
+    if (!force && (now - session.lastCheckpointTime) < 60) {
         return;
     }
     session.lastCheckpointTime = now;

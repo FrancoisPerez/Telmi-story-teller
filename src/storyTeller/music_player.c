@@ -146,7 +146,7 @@ static void musicplayer_clearSessionFile(void) {
 static void musicplayer_checkpointPlayback(bool force) {
     if (musicPlayerTracksCount == 0 || !audio_isPlaying()) return;
     long int now = get_time();
-    if (!force && (now - musicPlayerLastCheckpoint) < 20) return;
+    if (!force && (now - musicPlayerLastCheckpoint) < 60) return;
     musicplayer_saveSession();
 }
 

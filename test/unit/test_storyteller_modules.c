@@ -11,12 +11,15 @@
 #include "audio_dsp.h"
 #include "battery_guard.h"
 #include "hal_paths.h"
+#include "miyoo_fb.h"
 #include "music_meta.h"
 #include "nodes_index.h"
+#include "power_telemetry.h"
 #include "thumb_cache.h"
 #include "time_util.h"
 #include "ui_anim.h"
 #include "cjson/cJSON.h"
+#include "system/system.h"
 
 static const char *test_tmpDir(void) {
     const char *env = getenv("TMPDIR");
@@ -133,6 +136,83 @@ static void test_audio_dsp(void) {
     audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
     assert(dsp.liveEqBars[0] > 0.35f || dsp.liveEqBars[1] > 0.35f);
     assert(dsp.liveEqBars[0] <= 1.0f && dsp.liveEqBars[1] <= 1.0f && dsp.liveEqBars[2] <= 1.0f);
+
+    // 7. EQ meter bypass when screen OFF skips 3-band crossover updates completely
+    audio_dsp_init(&dsp);
+    dsp.autoLevelEnabled = false;
+    audio_dsp_setEqMeterEnabled(&dsp, false);
+    assert(!dsp.eqMeterEnabled);
+    for (int i = 0; i < 128; ++i) {
+        int16_t v = (int16_t) (20000.0 * sin((double) i * 0.35));
+        pcm[i * 2] = v;
+        pcm[i * 2 + 1] = v;
+    }
+    audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    assert(dsp.liveEqBars[0] == 0.15f && dsp.liveEqBars[1] == 0.15f && dsp.liveEqBars[2] == 0.15f);
+    assert(dsp.eqLowStateQ4 == 0 && dsp.eqMidStateQ4 == 0);
+    audio_dsp_setEqMeterEnabled(&dsp, true);
+    assert(dsp.eqMeterEnabled);
+    audio_dsp_processPcm(&dsp, (uint8_t *) pcm, sizeof(pcm), (int) sizeof(pcm), 2);
+    assert(dsp.liveEqBars[0] > 0.35f || dsp.liveEqBars[1] > 0.35f);
+
+    // 8. Mono (channels == 1) processing: boost, AGC, warm LP, and pause fade
+    audio_dsp_init(&dsp);
+    dsp.autoLevelEnabled = true;
+    int16_t monoBuf[128];
+    for (int b = 0; b < 8; ++b) {
+        for (int i = 0; i < 128; ++i) monoBuf[i] = 1600;
+        audio_dsp_processPcm(&dsp, (uint8_t *) monoBuf, sizeof(monoBuf), (int) sizeof(monoBuf), 1);
+    }
+    assert(dsp.agcGain > 1.25f && dsp.agcGain <= 2.01f);
+    audio_dsp_setRamp(&dsp, 0.0f, 10, 1000, AUDIO_DSP_FADE_PAUSE); // 10 mono frames
+    for (int i = 0; i < 128; ++i) monoBuf[i] = 16000;
+    r = audio_dsp_processPcm(&dsp, (uint8_t *) monoBuf, sizeof(monoBuf), (int) sizeof(monoBuf), 1);
+    assert(r.requestPause && monoBuf[127] == 0);
+
+    // 9. Night Mode warm LP across 22050 Hz and 44100 Hz sample rates
+    const int rates[2] = {22050, 44100};
+    for (int ri = 0; ri < 2; ++ri) {
+        audio_dsp_init(&dsp);
+        audio_dsp_setSampleRate(&dsp, rates[ri]);
+        assert(dsp.sampleRate == rates[ri]);
+        dsp.autoLevelEnabled = false;
+        dsp.warmEqEnabled = true;
+        for (int i = 0; i < 128; ++i) {
+            int16_t v = (i & 1) ? 16000 : -16000;
+            monoBuf[i] = v;
+        }
+        audio_dsp_processPcm(&dsp, (uint8_t *) monoBuf, sizeof(monoBuf), (int) sizeof(monoBuf), 1);
+        assert(abs(monoBuf[120]) < 12000); // Nyquist tone strongly attenuated at both rates
+    }
+
+    // 10. Extreme INT16_MIN (-32768) / INT16_MAX (+32767) overflow safety (mono & stereo)
+    assert(audio_dsp_softLimitGain(-32768, 2.0f) < 0);
+    assert(audio_dsp_softLimitGain(32767, 2.0f) > 0);
+    for (int ch = 1; ch <= 2; ++ch) {
+        audio_dsp_init(&dsp);
+        dsp.loudnessBoostEnabled = true;
+        dsp.autoLevelEnabled = true;
+        dsp.warmEqEnabled = true;
+        audio_dsp_setEqMeterEnabled(&dsp, true);
+
+        int16_t extNeg[256];
+        int16_t extPos[256];
+        int16_t extAlt[256];
+        for (int i = 0; i < 256; ++i) {
+            extNeg[i] = -32768;
+            extPos[i] = 32767;
+            extAlt[i] = (i & 1) ? 32767 : -32768;
+        }
+        audio_dsp_processPcm(&dsp, (uint8_t *) extNeg, sizeof(extNeg), (int) sizeof(extNeg), ch);
+        assert(extNeg[200] < 0); // no signed overflow wrap to positive!
+        audio_dsp_resetWarmLp(&dsp);
+        audio_dsp_processPcm(&dsp, (uint8_t *) extPos, sizeof(extPos), (int) sizeof(extPos), ch);
+        assert(extPos[200] > 0); // no signed overflow wrap to negative!
+        audio_dsp_processPcm(&dsp, (uint8_t *) extAlt, sizeof(extAlt), (int) sizeof(extAlt), ch);
+        assert(dsp.liveEqBars[0] >= 0.0f && dsp.liveEqBars[0] <= 1.0f);
+        assert(dsp.liveEqBars[1] >= 0.0f && dsp.liveEqBars[1] <= 1.0f);
+        assert(dsp.liveEqBars[2] >= 0.0f && dsp.liveEqBars[2] <= 1.0f);
+    }
 }
 
 static void test_atomic_file(void) {
@@ -453,22 +533,48 @@ static void test_ui_anim(void) {
 
     ui_anim_setHoldRing(&anim, true, 320, 413, 44, 1.5f);
     assert(anim.holdRing.active && anim.holdRing.progress == 1.0f);
+    ui_anim_setHoldRing(&anim, false, 0, 0, 24, 0.0f);
     ui_anim_triggerStarPop(&anim, 100, 100, true, 8000);
     assert(anim.starPop.active);
     ui_anim_tick(&anim, 8400);
     assert(!anim.starPop.active);
+    // Let HUD slide finish so pure low-power ambient pacing (not high-rate 60fps) is exercised
+    for (uint32_t t = 8416; t <= 8900; t += 16) {
+        ui_anim_tick(&anim, t);
+    }
+    assert(!ui_anim_isActive(&anim));
 
+    // Idle aura: 2.2s glow + 0.5s fadeout = 2.7s cutoff, exact 66ms deadline hits on first wakeup
     ui_anim_setAmbientGlow(&anim, true, 9000);
     assert(ui_anim_isAmbientActive(&anim));
-    ui_anim_tick(&anim, 9100);
+    assert(ui_anim_tick(&anim, 9100));
     assert(anim.ambient.glowActive);
-    ui_anim_tick(&anim, 15600); // >6.5s idle -> auto-settles to 0fps!
+    uint32_t auraWait0 = ui_anim_ambientWaitMs(&anim, 9100);
+    assert(auraWait0 == 67u);
+    uint32_t auraWait16 = ui_anim_ambientWaitMs(&anim, 9116);
+    assert(auraWait16 == 51u);
+    assert(!ui_anim_tick(&anim, 9116)); // not due yet at 16ms
+    assert(ui_anim_tick(&anim, 9116 + auraWait16)); // hits on very first wakeup!
+    assert(ui_anim_ambientWaitMs(&anim, 9300) == 0u); // overdue -> immediate
+    assert(ui_anim_tick(&anim, 11100) && anim.ambient.glowActive); // 2.1s < 2.2s still active
+    assert(ui_anim_tick(&anim, 11400) && anim.ambient.glowActive); // 2.4s in fadeout (2.2s..2.7s)
+    assert(ui_anim_tick(&anim, 11700)); // >= 2.7s (2200+500ms) -> auto-settles to 0fps!
     assert(!anim.ambient.glowActive && anim.ambient.glowIntensity == 0.0f);
+    assert(!ui_anim_isAmbientActive(&anim));
+    assert(ui_anim_ambientWaitMs(&anim, 11700) == 0u);
 
+    // Live EQ: exact 48ms deadline hits on first wakeup even after 2ms present
     ui_anim_setAmbientEq(&anim, true, 16000);
+    assert(ui_anim_isAmbientActive(&anim));
     float liveIn[3] = {0.85f, 0.45f, 0.92f};
     ui_anim_setLiveEqBars(&anim, liveIn, true);
-    for (uint32_t t = 16060; t <= 16600; t += 60) {
+    assert(ui_anim_tick(&anim, 16050));
+    assert(ui_anim_ambientWaitMs(&anim, 16050) == 49u);
+    uint32_t eqWait2 = ui_anim_ambientWaitMs(&anim, 16052);
+    assert(eqWait2 == 47u);
+    assert(!ui_anim_tick(&anim, 16052));
+    assert(ui_anim_tick(&anim, 16052 + eqWait2)); // hits on very first wakeup!
+    for (uint32_t t = 16150; t <= 16600; t += 50) {
         ui_anim_tick(&anim, t);
     }
     assert(anim.ambient.eqBars[0] > 0.70f && anim.ambient.eqBars[2] > 0.75f);
@@ -504,6 +610,260 @@ static void test_ui_anim(void) {
     assert(!anim.transition.active && !ui_anim_isActive(&anim));
 }
 
+static void test_miyoo_fb(void) {
+    // 1. 180-degree 1:1 rotation on odd width + padded strides with guard sentinels
+    const int oddW = 19, oddH = 7, srcPitch = 23, dstPitch = 29;
+    uint32_t oddSrc[23 * 7];
+    uint32_t oddDst[29 * 8];
+    const uint32_t guard = 0xDEADBEEFu;
+    for (int i = 0; i < 23 * 7; ++i) oddSrc[i] = 0xCAFEBABEu;
+    for (int i = 0; i < 29 * 8; ++i) oddDst[i] = guard;
+    for (int y = 0; y < oddH; ++y) {
+        for (int x = 0; x < oddW; ++x) {
+            oddSrc[y * srcPitch + x] = 0xFF000000u | ((uint32_t) y << 8) | (uint32_t) x;
+        }
+    }
+    miyoo_fb_blitRotate180_32(oddSrc, srcPitch, oddDst, dstPitch, oddW, oddH);
+    for (int y = 0; y < oddH; ++y) {
+        for (int x = 0; x < oddW; ++x) {
+            uint32_t expected = oddSrc[(oddH - 1 - y) * srcPitch + (oddW - 1 - x)];
+            assert(oddDst[y * dstPitch + x] == expected);
+        }
+        for (int x = oddW; x < dstPitch; ++x) {
+            assert(oddDst[y * dstPitch + x] == guard); // padding untouched!
+        }
+    }
+    for (int x = 0; x < dstPitch; ++x) {
+        assert(oddDst[oddH * dstPitch + x] == guard); // trailing guard row untouched!
+    }
+
+    // 2. Full 640x480 1:1 180-degree rotation (exercises NEON/16px unrolled path)
+    const int W = 640, H = 480;
+    uint32_t *fbSrc = (uint32_t *) malloc((size_t) W * (size_t) H * sizeof(uint32_t));
+    uint32_t *fbDst = (uint32_t *) malloc((size_t) W * (size_t) H * sizeof(uint32_t));
+    assert(fbSrc != NULL && fbDst != NULL);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            fbSrc[y * W + x] = 0xFF000000u | ((uint32_t) y << 12) | (uint32_t) x;
+        }
+    }
+    miyoo_fb_blitRotate180_32(fbSrc, W, fbDst, W, W, H);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint32_t expected = 0xFF000000u | ((uint32_t) (H - 1 - y) << 12) | (uint32_t) (W - 1 - x);
+            assert(fbDst[y * W + x] == expected);
+        }
+    }
+
+    // 3. Miyoo Mini v4 752x560 LUT scale + 180-degree rotation
+    const int v4W = 752, v4H = 560;
+    int xLut[752], yLut[560];
+    miyoo_fb_buildScaleRotate180Luts(W, H, v4W, v4H, xLut, yLut);
+    assert(xLut[0] == W - 1 && xLut[v4W - 1] == 0);
+    assert(yLut[0] == H - 1 && yLut[v4H - 1] == 0);
+    for (int i = 1; i < v4W; ++i) {
+        assert(xLut[i] >= 0 && xLut[i] < W && xLut[i] <= xLut[i - 1]);
+    }
+    for (int i = 1; i < v4H; ++i) {
+        assert(yLut[i] >= 0 && yLut[i] < H && yLut[i] <= yLut[i - 1]);
+    }
+
+    // Fill 4 distinct ARGB8888 quadrants in 640x480 source
+    const uint32_t cTL = 0xFFFF0000u; // Red
+    const uint32_t cTR = 0xFF00FF00u; // Green
+    const uint32_t cBL = 0xFF0000FFu; // Blue
+    const uint32_t cBR = 0xFFFFFF00u; // Yellow
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            fbSrc[y * W + x] = (y < H / 2) ? ((x < W / 2) ? cTL : cTR)
+                                           : ((x < W / 2) ? cBL : cBR);
+        }
+    }
+    uint32_t *v4DstLut = (uint32_t *) malloc((size_t) v4W * (size_t) v4H * sizeof(uint32_t));
+    uint32_t *v4DstNull = (uint32_t *) malloc((size_t) v4W * (size_t) v4H * sizeof(uint32_t));
+    assert(v4DstLut != NULL && v4DstNull != NULL);
+    miyoo_fb_blitScaleRotate180_32(fbSrc, W, H, W, v4DstLut, v4W, v4H, v4W, xLut, yLut);
+    miyoo_fb_blitScaleRotate180_32(fbSrc, W, H, W, v4DstNull, v4W, v4H, v4W, NULL, NULL);
+    // 180-degree rotation swaps diagonally opposite corners
+    assert(v4DstLut[0] == cBR);
+    assert(v4DstLut[v4W - 1] == cBL);
+    assert(v4DstLut[(v4H - 1) * v4W] == cTR);
+    assert(v4DstLut[(v4H - 1) * v4W + (v4W - 1)] == cTL);
+    assert(memcmp(v4DstLut, v4DstNull, (size_t) v4W * (size_t) v4H * sizeof(uint32_t)) == 0);
+
+    // Non-Miyoo host guard
+    assert(!miyoo_fb_init());
+    assert(!miyoo_fb_isActive());
+
+    free(fbSrc);
+    free(fbDst);
+    free(v4DstLut);
+    free(v4DstNull);
+}
+
+static void test_power_telemetry(void) {
+    // 1. /proc/<pid>/stat tick parser (normal + comm with spaces/nested parens + malformed)
+    unsigned long long ticks = 0ULL;
+    const char *stat1 =
+        "1234 (storyTeller) S 1 1234 1234 0 -1 4194304 512 0 12 0 150 45 0 0 20 0 3 0 999";
+    assert(power_telemetry_parseProcStatTicks(stat1, &ticks) && ticks == 195ULL);
+
+    const char *stat2 =
+        "9876 (my (weird) proc 2) R 1 2 3 -1 -1 0 10 20 30 40 1000 250 5 6";
+    assert(power_telemetry_parseProcStatTicks(stat2, &ticks) && ticks == 1250ULL);
+
+    assert(!power_telemetry_parseProcStatTicks(NULL, &ticks));
+    assert(!power_telemetry_parseProcStatTicks("123 no_parens", &ticks));
+    assert(!power_telemetry_parseProcStatTicks("123 (short) S 1 2 3", &ticks));
+    assert(!power_telemetry_parseProcStatTicks("123 (bad) S 1 2 3 4 5 6 7 8 9 10 abc 5", &ticks));
+
+    // 2. /proc/interrupts summing (2 CPUs online vs CPU1 offline, ignores HW IRQ # in desc)
+    const char *irqs2cpu =
+        "           CPU0       CPU1\n"
+        " 16:      12345       6789     GIC-0  29 Level     arch_timer\n"
+        " 25:        100          0     GIC-0  42 Level     i2c\n"
+        "IPI2:      5000       4321  Rescheduling interrupts\n"
+        "Err:          0\n";
+    assert(power_telemetry_sumInterrupts(irqs2cpu) ==
+           (12345ULL + 6789ULL + 100ULL + 5000ULL + 4321ULL));
+
+    const char *irqs1cpu =
+        "           CPU0\n"
+        " 16:      10000     GIC-0  29 Level     arch_timer\n"
+        " 25:        250     GIC-0  42 Level     i2c\n";
+    assert(power_telemetry_sumInterrupts(irqs1cpu) == 10250ULL);
+    assert(power_telemetry_sumInterrupts(NULL) == 0ULL);
+    assert(power_telemetry_sumInterrupts("") == 0ULL);
+
+    // 3. CPU% tenths calculation
+    assert(power_telemetry_calcCpuTenths(252ULL, 60000UL, 100L) == 42);
+    assert(power_telemetry_calcCpuTenths(6000ULL, 60000UL, 100L) == 1000);
+    assert(power_telemetry_calcCpuTenths(0ULL, 60000UL, 100L) == 0);
+    assert(power_telemetry_calcCpuTenths(10ULL, 0UL, 100L) == -1);
+    assert(power_telemetry_calcCpuTenths(10ULL, 60000UL, 0L) == -1);
+
+    // 4. KV line formatting (populated + unavailable/charging)
+    PowerTelemetrySample s;
+    memset(&s, 0, sizeof(s));
+    s.monotonicSec = 120;
+    s.screenOn = false;
+    s.playState = POWER_PLAY_PLAYING;
+    s.cpuFreqKhz = 400000;
+    snprintf(s.governor, sizeof(s.governor), "powersave");
+    s.cpu1Online = 0;
+    s.pwmDutyCycle = 0;
+    s.batteryPct = 85;
+    s.cpuPercentTenths = 42;
+    s.procTickDelta = 252;
+    s.irqDelta = 4120;
+    s.irqsPerSecTenths = 687;
+
+    char line[256];
+    assert(power_telemetry_formatLine(&s, line, sizeof(line)) > 0);
+    assert(strcmp(line,
+                  "t=120 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=85% cpu=4.2% ticks=252 irqs=4120 irqs_s=68.7") == 0);
+
+    memset(&s, 0, sizeof(s));
+    s.monotonicSec = 60;
+    s.screenOn = true;
+    s.playState = POWER_PLAY_IDLE;
+    s.cpuFreqKhz = -1;
+    s.cpu1Online = -1;
+    s.pwmDutyCycle = -1;
+    s.batteryPct = 500;
+    s.cpuPercentTenths = -1;
+    assert(power_telemetry_formatLine(&s, line, sizeof(line)) > 0);
+    assert(strcmp(line,
+                  "t=60 scr=on state=idle freq=na gov=na cpu1=na pwm=na bat=CHG cpu=na ticks=0 irqs=0 irqs_s=0.0") == 0);
+
+    // 5. Opt-in .powerlog gating & 60s flush lifecycle
+    char root[512], tmpUpdate[560], cfgDir[580], flagFile[620], logFile[620], logsDir[580];
+    snprintf(root, sizeof(root), "%s/telmi_unit_pt_%d", test_tmpDir(), (int) getpid());
+    snprintf(tmpUpdate, sizeof(tmpUpdate), "%s/.tmp_update", root);
+    snprintf(cfgDir, sizeof(cfgDir), "%s/config", tmpUpdate);
+    snprintf(logsDir, sizeof(logsDir), "%s/logs", tmpUpdate);
+    snprintf(flagFile, sizeof(flagFile), "%s/.powerlog", cfgDir);
+    snprintf(logFile, sizeof(logFile), "%s/power.log", logsDir);
+
+    mkdir(root, 0777);
+    mkdir(tmpUpdate, 0777);
+    mkdir(cfgDir, 0777);
+    remove(flagFile);
+    remove(logFile);
+
+    hal_setRootPathOverride(root);
+    time_resetForTest();
+    time_setMockMonotonicMs(1000UL, true);
+
+    power_telemetry_init();
+    assert(!power_telemetry_isEnabled());
+    time_setMockMonotonicMs(70000UL, true);
+    power_telemetry_tick(true, POWER_PLAY_PLAYING, 80);
+    assert(access(logFile, F_OK) != 0);
+
+    FILE *fp = fopen(flagFile, "w");
+    assert(fp != NULL);
+    fclose(fp);
+
+    time_setMockMonotonicMs(1000UL, true);
+    power_telemetry_init();
+    assert(power_telemetry_isEnabled());
+
+    time_setMockMonotonicMs(60999UL, true);
+    power_telemetry_tick(true, POWER_PLAY_PLAYING, 80);
+    assert(access(logFile, F_OK) != 0);
+
+    time_setMockMonotonicMs(61000UL, true);
+    power_telemetry_tick(false, POWER_PLAY_PAUSED, 79);
+    assert(access(logFile, F_OK) == 0);
+
+    fp = fopen(logFile, "r");
+    assert(fp != NULL);
+    char logged[512] = "";
+    assert(fgets(logged, sizeof(logged), fp) != NULL);
+    assert(strstr(logged, "t=61 scr=off state=pause ") != NULL);
+    assert(strstr(logged, " bat=79% ") != NULL);
+    assert(fgets(logged, sizeof(logged), fp) == NULL);
+    fclose(fp);
+
+    power_telemetry_shutdown();
+    assert(!power_telemetry_isEnabled());
+    hal_setRootPathOverride(NULL);
+    time_resetForTest();
+
+    remove(logFile);
+    remove(flagFile);
+    rmdir(logsDir);
+    rmdir(cfgDir);
+    rmdir(tmpUpdate);
+    rmdir(root);
+}
+
+static void test_system_dvfs(void) {
+    // Governor token matching
+    assert(system_cpu_tokenInList("conservative ondemand userspace powersave performance\n", "ondemand"));
+    assert(system_cpu_tokenInList("conservative ondemand userspace powersave performance", "powersave"));
+    assert(system_cpu_tokenInList("powersave", "powersave"));
+    assert(!system_cpu_tokenInList("conservative ondemand", "powersave"));
+    assert(!system_cpu_tokenInList("ondemand_x", "ondemand"));
+    assert(!system_cpu_tokenInList("", "ondemand"));
+    assert(!system_cpu_tokenInList(NULL, "ondemand"));
+
+    // Responsive max frequency selection (ascending, descending, non-1GHz OPP table, continuous)
+    assert(system_cpu_selectResponsiveMaxFreq(
+               400000, 1200000, "400000 600000 800000 1000000 1200000", 1000000) == 1000000);
+    assert(system_cpu_selectResponsiveMaxFreq(
+               400000, 1200000, "1200000 1000000 800000 600000 400000", 1000000) == 1000000);
+    assert(system_cpu_selectResponsiveMaxFreq(
+               400000, 1200000, "400000 600000 800000 1100000 1200000", 1000000) == 800000);
+    assert(system_cpu_selectResponsiveMaxFreq(
+               400000, 1200000, "", 1000000) == 1000000);
+    assert(system_cpu_selectResponsiveMaxFreq(
+               400000, 800000, NULL, 1000000) == 800000);
+    assert(system_cpu_selectResponsiveMaxFreq(
+               1200000, 1400000, "1200000 1400000", 1000000) == 1200000);
+}
+
 int main(void) {
     test_hal_paths();
     test_time_util();
@@ -515,6 +875,9 @@ int main(void) {
     test_battery_guard();
     test_parameters();
     test_ui_anim();
-    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (10 suites)\n");
+    test_miyoo_fb();
+    test_power_telemetry();
+    test_system_dvfs();
+    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (13 suites)\n");
     return 0;
 }
