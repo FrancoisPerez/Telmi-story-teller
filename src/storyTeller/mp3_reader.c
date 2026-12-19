@@ -3,6 +3,7 @@
 #include "crypt_helpers.h"
 #include "hal_hw.h"
 #include "hal_paths.h"
+#include "time_util.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -27,16 +28,21 @@
 #include "utils/file.h"
 #include "utils/str.h"
 
-#define MP3_AUDIO_SAMPLE_RATE 44100
-#define MP3_AUDIO_CHANNELS 2
-#define MP3_AUDIO_BUFFER_SAMPLES 8192
+#define MP3_DEFAULT_SAMPLE_RATE 44100
+#define MP3_DEFAULT_CHANNELS 2
 #define AUDIO_SMOOTH_FADE_MS 150
+#define AUDIO_IDLE_CLOSE_DELAY_MS 1500UL
 
 #define MP3_CACHE_MAGIC 0x43333350u // "MP3C"
 #define MP3_CACHE_VERSION 1
 #define MP3_CACHE_HEADER_SIZE (sizeof(uint32_t) + sizeof(int) + sizeof(off_t) + sizeof(double) + sizeof(off_t) + sizeof(size_t))
 #define MP3_CACHE_MAX_FILL 200000
 #define AUDIO_DURATION_CACHE_SIZE 128
+
+// Exact native sample rates accepted by Miyoo MI_AO_SetPubAttr (verified via libmi_ao.so).
+static const long mp3SupportedRates[] = {
+    8000L, 11025L, 12000L, 16000L, 22050L, 24000L, 32000L, 44100L, 48000L
+};
 
 static const int mpeg1Layer3Bitrates[15] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320};
 static const int mpeg2Layer3Bitrates[15] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
@@ -46,17 +52,30 @@ static mpg123_handle *mpgPoolHandle = NULL;
 static bool mpgStreamOpen = false;
 static int mpgFd = -1;
 
+// Playback state protected by audioMutex (never hold audioMutex across SDL_*Audio calls!).
 static pthread_mutex_t audioMutex = PTHREAD_MUTEX_INITIALIZER;
 static double musicDuration = 0.0;
 static double currentPosition = 0.0;
+static int activeSampleRate = MP3_DEFAULT_SAMPLE_RATE;
+static int activeChannels = MP3_DEFAULT_CHANNELS;
 static bool isPlaying = false;
 static bool isPaused = false;
 static bool isFinished = true;
 static bool seekRequested = false;
 static double seekTarget = 0.0;
 static AudioDspState audioDsp;
+
+// SDL audio hardware device state (main-thread only; never mutated while holding audioMutex).
 static bool sdlAudioOpened = false;
 static bool sdlAudioPaused = true;
+static int sdlOpenedRate = 0;
+static int sdlOpenedChannels = 0;
+static Uint16 sdlOpenedSamples = 0;
+static bool sdlIdleTimerActive = false;
+static unsigned long sdlIdleSinceMs = 0;
+#ifdef PLATFORM_MIYOOMINI
+static bool miSysInitAttempted = false;
+#endif
 
 typedef struct {
     uint64_t hash;
@@ -64,6 +83,85 @@ typedef struct {
 } audioDurationCacheEntry;
 
 static audioDurationCacheEntry audioDurationCache[AUDIO_DURATION_CACHE_SIZE];
+
+static bool mp3_isSupportedRate(long rate) {
+    for (size_t i = 0; i < sizeof(mp3SupportedRates) / sizeof(mp3SupportedRates[0]); ++i) {
+        if (mp3SupportedRates[i] == rate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Largest glitch-free pow2 DMA buffer within MI_AO hardware limits:
+//   0 < samples <= freq, samples * channels * 2 <= 51200 B, (1000 * samples) / freq >= 10 ms.
+static Uint16 mp3_bufferSamplesForRate(int rate) {
+    return (rate >= 22050) ? 8192u : 4096u;
+}
+
+static void mp3_configureNativeFormats(mpg123_handle *handle) {
+    if (handle == NULL) return;
+    mpg123_format_none(handle);
+    for (size_t i = 0; i < sizeof(mp3SupportedRates) / sizeof(mp3SupportedRates[0]); ++i) {
+        mpg123_format(handle, mp3SupportedRates[i], MPG123_MONO | MPG123_STEREO, MPG123_ENC_SIGNED_16);
+    }
+}
+
+static void mp3_lockSingleFormat(mpg123_handle *handle, int rate, int channels) {
+    if (handle == NULL) return;
+    int chFlag = (channels == 1) ? MPG123_MONO : MPG123_STEREO;
+    mpg123_format_none(handle);
+    mpg123_format(handle, (long) rate, chFlag, MPG123_ENC_SIGNED_16);
+}
+
+static bool mp3_hasDecoder(const char *name) {
+    const char **decs = mpg123_supported_decoders();
+    if (decs == NULL) {
+        return false;
+    }
+    for (size_t i = 0; decs[i] != NULL; ++i) {
+        if (strcmp(decs[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static mpg123_handle *mp3_createDecoderHandle(void) {
+    int err = 0;
+    mpg123_handle *handle = NULL;
+    // Prefer ARM NEON decoder when compiled into libmpg123; fall back cleanly otherwise.
+    if (mp3_hasDecoder("NEON")) {
+        handle = mpg123_new("NEON", &err);
+    }
+    if (handle == NULL) {
+        handle = mpg123_new(NULL, &err);
+    }
+    if (handle != NULL) {
+        mp3_configureNativeFormats(handle);
+    }
+    return handle;
+}
+
+#ifdef PLATFORM_MIYOOMINI
+// When SDL_INIT_VIDEO is bypassed (direct /dev/fb0 presenter), libSDL2's fb_init() no longer runs.
+// Call MI_SYS_Init() once via SDL_LoadObject before the first SDL_OpenAudio() as a safe fast-boot guard.
+static void audio_ensureMiSysInit(void) {
+    if (miSysInitAttempted) {
+        return;
+    }
+    miSysInitAttempted = true;
+    void *lib = SDL_LoadObject("libmi_sys.so");
+    if (lib != NULL) {
+        void *sym = SDL_LoadFunction(lib, "MI_SYS_Init");
+        if (sym != NULL) {
+            int (*miSysInitFn)(void) = NULL;
+            memcpy(&miSysInitFn, &sym, sizeof(miSysInitFn));
+            (void) miSysInitFn();
+        }
+    }
+}
+#endif
 
 static int mp3_frame_bitrate(const uint8_t *data, size_t length) {
     int bitrateKbps = -1;
@@ -267,14 +365,6 @@ static void mp3_scanCache_set(const char *path, mpg123_handle *handle, double du
     }
 }
 
-static void audio_syncDevicePause(bool shouldPause) {
-    if (!sdlAudioOpened || shouldPause == sdlAudioPaused) {
-        return;
-    }
-    SDL_PauseAudio(shouldPause ? 1 : 0);
-    sdlAudioPaused = shouldPause;
-}
-
 static off_t mp3_frameForTime(mpg123_handle *handle, double seconds) {
     if (seconds <= 0.0) return 0;
     double tpf = mpg123_tpf(handle);
@@ -292,7 +382,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             currentPosition = seekTarget;
             if (audioDsp.fadeAction != AUDIO_DSP_FADE_SLEEP) {
                 audioDsp.gainCurrent = 0.0f;
-                audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+                audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, activeSampleRate, AUDIO_DSP_FADE_NONE);
             }
         }
     }
@@ -309,14 +399,14 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
     }
     if (result == MPG123_OK || result == MPG123_NEW_FORMAT) {
         if (done > 0) {
-            AudioDspResult dspRes = audio_dsp_processPcm(&audioDsp, stream, done, len, MP3_AUDIO_CHANNELS);
+            AudioDspResult dspRes = audio_dsp_processPcm(&audioDsp, stream, done, len, activeChannels);
             if (dspRes.requestPause) {
                 isPaused = true;
             }
             if (done < (size_t) len) {
                 memset(stream + done, 0, (size_t) len - done);
             }
-            currentPosition += (double) done / (2.0 * (double) MP3_AUDIO_CHANNELS * (double) MP3_AUDIO_SAMPLE_RATE);
+            currentPosition += (double) done / (2.0 * (double) activeChannels * (double) activeSampleRate);
         } else {
             memset(stream, 0, (size_t) len);
         }
@@ -330,6 +420,93 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         memset(stream, 0, (size_t) len);
     }
     pthread_mutex_unlock(&audioMutex);
+}
+
+// Main-thread only; audioMutex MUST be unlocked when calling SDL_CloseAudio / SDL_OpenAudio / SDL_PauseAudio.
+static void audio_closeDeviceNow(void) {
+    if (!sdlAudioOpened) {
+        sdlIdleTimerActive = false;
+        return;
+    }
+    if (!sdlAudioPaused) {
+        SDL_PauseAudio(1);
+        sdlAudioPaused = true;
+    }
+    SDL_CloseAudio();
+    sdlAudioOpened = false;
+    sdlAudioPaused = true;
+    sdlOpenedRate = 0;
+    sdlOpenedChannels = 0;
+    sdlOpenedSamples = 0;
+    sdlIdleTimerActive = false;
+}
+
+static bool audio_openDeviceForFormat(int rate, int channels) {
+    Uint16 wantSamples = mp3_bufferSamplesForRate(rate);
+    if (sdlAudioOpened &&
+        sdlOpenedRate == rate &&
+        sdlOpenedChannels == channels &&
+        sdlOpenedSamples == wantSamples) {
+        return true;
+    }
+
+    if (sdlAudioOpened) {
+        audio_closeDeviceNow();
+    }
+
+#ifdef PLATFORM_MIYOOMINI
+    audio_ensureMiSysInit();
+#endif
+
+    SDL_AudioSpec want;
+    memset(&want, 0, sizeof(want));
+    want.freq = rate;
+    want.format = AUDIO_S16SYS;
+    want.channels = (Uint8) channels;
+    want.samples = wantSamples;
+    want.callback = audio_callback;
+    want.userdata = NULL;
+
+    if (SDL_OpenAudio(&want, NULL) < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "SDL_OpenAudio failed (%dHz %dch %u samples)",
+                 rate, channels, (unsigned) wantSamples);
+        hal_writeLog("mp3_reader", msg);
+        return false;
+    }
+
+    sdlAudioOpened = true;
+    sdlAudioPaused = true;
+    sdlOpenedRate = rate;
+    sdlOpenedChannels = channels;
+    sdlOpenedSamples = wantSamples;
+    sdlIdleTimerActive = false;
+
+    // MMIYOO_OpenDevice resets MI_AO volume to system.json "vol" (often MAX on 283!).
+    // Keep device paused and unconditionally re-apply TelmiOS's active validated volume BEFORE unpausing.
+    SDL_PauseAudio(1);
+    hal_settings_setVolume(hal_settings_getVolume(), true);
+    return true;
+}
+
+static void audio_syncDevicePause(bool shouldPause) {
+    if (shouldPause) {
+        if (sdlAudioOpened && !sdlAudioPaused) {
+            SDL_PauseAudio(1);
+            sdlAudioPaused = true;
+            sdlIdleTimerActive = true;
+            sdlIdleSinceMs = time_monotonicMs();
+        } else if (sdlAudioOpened && sdlAudioPaused && !sdlIdleTimerActive) {
+            sdlIdleTimerActive = true;
+            sdlIdleSinceMs = time_monotonicMs();
+        }
+    } else {
+        sdlIdleTimerActive = false;
+        if (sdlAudioOpened && sdlAudioPaused) {
+            SDL_PauseAudio(0);
+            sdlAudioPaused = false;
+        }
+    }
 }
 
 static void audio_closeLocked(void) {
@@ -397,7 +574,7 @@ bool audio_isPaused(void) {
 void audio_pause(void) {
     pthread_mutex_lock(&audioMutex);
     if (isPlaying && !isFinished && !isPaused) {
-        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_PAUSE);
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, AUDIO_SMOOTH_FADE_MS, activeSampleRate, AUDIO_DSP_FADE_PAUSE);
         if (r.requestPause) isPaused = true;
     }
     pthread_mutex_unlock(&audioMutex);
@@ -417,14 +594,29 @@ void audio_pauseImmediate(void) {
 }
 
 void audio_resume(void) {
+    bool needsReopen = !sdlAudioOpened;
     pthread_mutex_lock(&audioMutex);
+    bool canPlay = (mpgStreamOpen && !isFinished);
+    int rate = activeSampleRate;
+    int channels = activeChannels;
     isPaused = false;
     audioDsp.sleepFadeCompleted = false;
-    audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
-    bool canPlay = (mpgStreamOpen && !isFinished);
-    pthread_mutex_unlock(&audioMutex);
     if (canPlay) {
-        audio_syncDevicePause(false);
+        if (needsReopen) {
+            audioDsp.gainCurrent = 0.0f;
+        }
+        audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, rate, AUDIO_DSP_FADE_NONE);
+    }
+    pthread_mutex_unlock(&audioMutex);
+
+    if (canPlay) {
+        if (audio_openDeviceForFormat(rate, channels)) {
+            audio_syncDevicePause(false);
+        } else {
+            pthread_mutex_lock(&audioMutex);
+            isPaused = true;
+            pthread_mutex_unlock(&audioMutex);
+        }
     }
 }
 
@@ -439,7 +631,7 @@ void audio_startSleepFade(int fadeSeconds) {
         audioDsp.sleepFadeCompleted = true;
     } else if (audioDsp.fadeAction != AUDIO_DSP_FADE_SLEEP) {
         audioDsp.sleepFadeCompleted = false;
-        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, fadeSeconds * 1000, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_SLEEP);
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, fadeSeconds * 1000, activeSampleRate, AUDIO_DSP_FADE_SLEEP);
         if (r.requestPause) isPaused = true;
     }
     pthread_mutex_unlock(&audioMutex);
@@ -463,7 +655,7 @@ void audio_cancelSleepFade(void) {
     pthread_mutex_lock(&audioMutex);
     if (audioDsp.fadeAction == AUDIO_DSP_FADE_SLEEP) {
         audioDsp.sleepFadeCompleted = false;
-        audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
+        audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, activeSampleRate, AUDIO_DSP_FADE_NONE);
     }
     pthread_mutex_unlock(&audioMutex);
 }
@@ -487,9 +679,14 @@ void audio_setWarmEq(bool enabled) {
     pthread_mutex_lock(&audioMutex);
     audioDsp.warmEqEnabled = enabled;
     if (!enabled) {
-        audioDsp.warmLpState[0] = 0.0f;
-        audioDsp.warmLpState[1] = 0.0f;
+        audio_dsp_resetWarmLp(&audioDsp);
     }
+    pthread_mutex_unlock(&audioMutex);
+}
+
+void audio_setEqMeterEnabled(bool enabled) {
+    pthread_mutex_lock(&audioMutex);
+    audio_dsp_setEqMeterEnabled(&audioDsp, enabled);
     pthread_mutex_unlock(&audioMutex);
 }
 
@@ -497,7 +694,7 @@ bool audio_getLiveEqBars(float out[3]) {
     if (out == NULL) return false;
     pthread_mutex_lock(&audioMutex);
     bool active = isPlaying && !isFinished && !isPaused;
-    if (active) {
+    if (active && audioDsp.eqMeterEnabled) {
         out[0] = audioDsp.liveEqBars[0];
         out[1] = audioDsp.liveEqBars[1];
         out[2] = audioDsp.liveEqBars[2];
@@ -513,7 +710,7 @@ bool audio_getLiveEqBars(float out[3]) {
 void audio_startShutdownFade(int durationMs) {
     pthread_mutex_lock(&audioMutex);
     if (isPlaying && !isFinished && !isPaused) {
-        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, durationMs, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_PAUSE);
+        AudioDspResult r = audio_dsp_setRamp(&audioDsp, 0.0f, durationMs, activeSampleRate, AUDIO_DSP_FADE_PAUSE);
         if (r.requestPause) isPaused = true;
     }
     pthread_mutex_unlock(&audioMutex);
@@ -521,9 +718,18 @@ void audio_startShutdownFade(int durationMs) {
 
 void audio_syncPowerState(void) {
     pthread_mutex_lock(&audioMutex);
-    bool shouldPause = (!mpgStreamOpen) || isFinished || (isPaused && audioDsp.fadeAction == AUDIO_DSP_FADE_NONE);
+    bool shouldPause = (!mpgStreamOpen) || isFinished ||
+                       (isPaused && audioDsp.fadeAction == AUDIO_DSP_FADE_NONE);
     pthread_mutex_unlock(&audioMutex);
+
     audio_syncDevicePause(shouldPause);
+
+    if (shouldPause && sdlAudioOpened && sdlAudioPaused && sdlIdleTimerActive) {
+        unsigned long elapsed = time_monotonicMs() - sdlIdleSinceMs;
+        if (elapsed >= AUDIO_IDLE_CLOSE_DELAY_MS) {
+            audio_closeDeviceNow();
+        }
+    }
 }
 
 void audio_free_music(void) {
@@ -534,7 +740,12 @@ void audio_free_music(void) {
     audio_syncDevicePause(true);
 }
 
-double audio_getDuration(void) { return musicDuration; }
+double audio_getDuration(void) {
+    pthread_mutex_lock(&audioMutex);
+    double dur = musicDuration;
+    pthread_mutex_unlock(&audioMutex);
+    return dur;
+}
 
 double audio_getPosition(void) {
     pthread_mutex_lock(&audioMutex);
@@ -554,72 +765,152 @@ void audio_setPosition(double position) {
     pthread_mutex_unlock(&audioMutex);
 }
 
+// Re-open the already-open stream fd locked to 44100 Hz stereo fallback (called with audioMutex held).
+static bool audio_reopenFallbackLocked(double seekPos) {
+    if (!mpgStreamOpen || mpgPoolHandle == NULL || mpgFd < 0) {
+        return false;
+    }
+    mpg123_close(mpgPoolHandle);
+    mpgStreamOpen = false;
+    if (lseek(mpgFd, 0, SEEK_SET) < 0) {
+        return false;
+    }
+    mp3_lockSingleFormat(mpgPoolHandle, MP3_DEFAULT_SAMPLE_RATE, MP3_DEFAULT_CHANNELS);
+    if (mpg123_open_fd(mpgPoolHandle, mpgFd) != MPG123_OK) {
+        return false;
+    }
+    mpgStreamOpen = true;
+    activeSampleRate = MP3_DEFAULT_SAMPLE_RATE;
+    activeChannels = MP3_DEFAULT_CHANNELS;
+    audio_dsp_setSampleRate(&audioDsp, activeSampleRate);
+    currentPosition = 0.0;
+    if (seekPos > 0.0) {
+        long rate = 0;
+        int ch = 0, enc = 0;
+        (void) mpg123_getformat(mpgPoolHandle, &rate, &ch, &enc);
+        if (mpg123_tpf(mpgPoolHandle) <= 0.0) {
+            unsigned char frameBuffer[8192];
+            size_t frameDone = 0;
+            mpg123_decode(mpgPoolHandle, NULL, 0, frameBuffer, sizeof(frameBuffer), &frameDone);
+        }
+        off_t frame = mp3_frameForTime(mpgPoolHandle, seekPos);
+        if (mpg123_seek_frame(mpgPoolHandle, frame, SEEK_SET) >= 0) {
+            currentPosition = seekPos;
+        }
+    }
+    audioDsp.gainCurrent = 0.0f;
+    audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, activeSampleRate, AUDIO_DSP_FADE_NONE);
+    return true;
+}
+
 void audio_play_path(const char *soundPath, double position, bool askDuration) {
+    // Pause callback before swapping stream/format (never hold audioMutex across SDL_*Audio).
+    audio_syncDevicePause(true);
+
     pthread_mutex_lock(&audioMutex);
     audio_closeLocked();
     musicDuration = 0.0;
     if (position < 0.0) position = 0.0;
 
     bool started = false;
+    int targetRate = MP3_DEFAULT_SAMPLE_RATE;
+    int targetChannels = MP3_DEFAULT_CHANNELS;
+    double resolvedPos = 0.0;
+
     int fd = open(soundPath, O_RDONLY);
     if (fd >= 0) {
         if (mpgPoolHandle == NULL) {
-            int error = 0;
-            mpgPoolHandle = mpg123_new(NULL, &error);
-            if (mpgPoolHandle != NULL) {
-                mpg123_format_none(mpgPoolHandle);
-                mpg123_format(mpgPoolHandle, MP3_AUDIO_SAMPLE_RATE, MP3_AUDIO_CHANNELS, MPG123_ENC_SIGNED_16);
-            }
+            mpgPoolHandle = mp3_createDecoderHandle();
+        } else {
+            mp3_configureNativeFormats(mpgPoolHandle);
         }
         if (mpgPoolHandle != NULL) {
             if (mpg123_open_fd(mpgPoolHandle, fd) == MPG123_OK) {
                 mpgStreamOpen = true;
                 mpgFd = fd;
-                musicDuration = -1.0;
-                if (askDuration) {
-                    double cachedDuration = audio_duration_cache_get(soundPath);
-                    if (cachedDuration >= 0.0) {
-                        musicDuration = cachedDuration;
-                    } else {
-                        musicDuration = mp3_duration_estimate(soundPath);
-                        if (musicDuration < 0.0) {
-                            double scanCacheDuration = mp3_scanCache_get(soundPath, mpgPoolHandle);
-                            if (scanCacheDuration >= 0.0) {
-                                musicDuration = scanCacheDuration;
-                            } else if (mpg123_scan(mpgPoolHandle) == MPG123_OK) {
-                                off_t length = mpg123_length(mpgPoolHandle);
-                                if (length > 0) {
-                                    double sourceRate = (double) MP3_AUDIO_SAMPLE_RATE;
-                                    struct mpg123_frameinfo frameInfo;
-                                    if (mpg123_info(mpgPoolHandle, &frameInfo) == MPG123_OK && frameInfo.rate > 0) {
-                                        sourceRate = (double) frameInfo.rate;
-                                    }
-                                    musicDuration = (double) length / sourceRate;
-                                }
-                                mp3_scanCache_set(soundPath, mpgPoolHandle, musicDuration);
-                            }
+
+                long fmtRate = 0;
+                int fmtChannels = 0;
+                int fmtEncoding = 0;
+                if (mpg123_getformat(mpgPoolHandle, &fmtRate, &fmtChannels, &fmtEncoding) == MPG123_OK &&
+                    mp3_isSupportedRate(fmtRate) &&
+                    (fmtChannels == 1 || fmtChannels == 2) &&
+                    fmtEncoding == MPG123_ENC_SIGNED_16) {
+                    targetRate = (int) fmtRate;
+                    targetChannels = fmtChannels;
+                    // Lock handle to detected native format so mid-stream glitches cannot shift format.
+                    mp3_lockSingleFormat(mpgPoolHandle, targetRate, targetChannels);
+                } else {
+                    // Unsupported rate/channel count -> cleanly fall back to 44100 Hz stereo.
+                    mpg123_close(mpgPoolHandle);
+                    mpgStreamOpen = false;
+                    if (lseek(fd, 0, SEEK_SET) >= 0) {
+                        mp3_lockSingleFormat(mpgPoolHandle, MP3_DEFAULT_SAMPLE_RATE, MP3_DEFAULT_CHANNELS);
+                        if (mpg123_open_fd(mpgPoolHandle, fd) == MPG123_OK) {
+                            mpgStreamOpen = true;
+                            targetRate = MP3_DEFAULT_SAMPLE_RATE;
+                            targetChannels = MP3_DEFAULT_CHANNELS;
                         }
-                        audio_duration_cache_set(soundPath, musicDuration);
                     }
                 }
-                if (musicDuration > 0.0 && position > musicDuration) position = musicDuration;
-                if (position > 0.0) {
-                    unsigned char frameBuffer[8192];
-                    size_t frameDone = 0;
-                    mpg123_decode(mpgPoolHandle, NULL, 0, frameBuffer, sizeof(frameBuffer), &frameDone);
-                    off_t frame = mp3_frameForTime(mpgPoolHandle, position);
-                    if (mpg123_seek_frame(mpgPoolHandle, frame, SEEK_SET) >= 0) {
-                        currentPosition = position;
+
+                if (mpgStreamOpen) {
+                    activeSampleRate = targetRate;
+                    activeChannels = targetChannels;
+                    audio_dsp_setSampleRate(&audioDsp, activeSampleRate);
+
+                    musicDuration = -1.0;
+                    if (askDuration) {
+                        double cachedDuration = audio_duration_cache_get(soundPath);
+                        if (cachedDuration >= 0.0) {
+                            musicDuration = cachedDuration;
+                        } else {
+                            musicDuration = mp3_duration_estimate(soundPath);
+                            if (musicDuration < 0.0) {
+                                double scanCacheDuration = mp3_scanCache_get(soundPath, mpgPoolHandle);
+                                if (scanCacheDuration >= 0.0) {
+                                    musicDuration = scanCacheDuration;
+                                } else if (mpg123_scan(mpgPoolHandle) == MPG123_OK) {
+                                    off_t length = mpg123_length(mpgPoolHandle);
+                                    if (length > 0) {
+                                        double sourceRate = (double) activeSampleRate;
+                                        struct mpg123_frameinfo frameInfo;
+                                        if (mpg123_info(mpgPoolHandle, &frameInfo) == MPG123_OK && frameInfo.rate > 0) {
+                                            sourceRate = (double) frameInfo.rate;
+                                        }
+                                        musicDuration = (double) length / sourceRate;
+                                    }
+                                    mp3_scanCache_set(soundPath, mpgPoolHandle, musicDuration);
+                                }
+                            }
+                            audio_duration_cache_set(soundPath, musicDuration);
+                        }
                     }
+                    if (musicDuration > 0.0 && position > musicDuration) position = musicDuration;
+                    if (position > 0.0) {
+                        if (mpg123_tpf(mpgPoolHandle) <= 0.0) {
+                            unsigned char frameBuffer[8192];
+                            size_t frameDone = 0;
+                            mpg123_decode(mpgPoolHandle, NULL, 0, frameBuffer, sizeof(frameBuffer), &frameDone);
+                        }
+                        off_t frame = mp3_frameForTime(mpgPoolHandle, position);
+                        if (mpg123_seek_frame(mpgPoolHandle, frame, SEEK_SET) >= 0) {
+                            currentPosition = position;
+                        }
+                    }
+                    resolvedPos = currentPosition;
+                    isPlaying = true;
+                    isPaused = false;
+                    isFinished = false;
+                    seekRequested = false;
+                    audioDsp.gainCurrent = 0.0f;
+                    audioDsp.sleepFadeCompleted = false;
+                    audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, activeSampleRate, AUDIO_DSP_FADE_NONE);
+                    started = true;
+                } else {
+                    hal_writeLog("mp3_reader", "mpg123 fallback open failed");
+                    audio_closeLocked();
                 }
-                isPlaying = true;
-                isPaused = false;
-                isFinished = false;
-                seekRequested = false;
-                audioDsp.gainCurrent = 0.0f;
-                audioDsp.sleepFadeCompleted = false;
-                audio_dsp_setRamp(&audioDsp, 1.0f, AUDIO_SMOOTH_FADE_MS, MP3_AUDIO_SAMPLE_RATE, AUDIO_DSP_FADE_NONE);
-                started = true;
             } else {
                 hal_writeLog("mp3_reader", "mpg123_open_fd failed");
                 close(fd);
@@ -632,7 +923,29 @@ void audio_play_path(const char *soundPath, double position, bool askDuration) {
         hal_writeLog("mp3_reader", "open failed");
     }
     pthread_mutex_unlock(&audioMutex);
-    audio_syncDevicePause(!started);
+
+    if (started) {
+        bool deviceReady = audio_openDeviceForFormat(targetRate, targetChannels);
+        if (!deviceReady &&
+            (targetRate != MP3_DEFAULT_SAMPLE_RATE || targetChannels != MP3_DEFAULT_CHANNELS)) {
+            pthread_mutex_lock(&audioMutex);
+            bool fallbackOk = audio_reopenFallbackLocked(resolvedPos);
+            pthread_mutex_unlock(&audioMutex);
+            if (fallbackOk) {
+                deviceReady = audio_openDeviceForFormat(MP3_DEFAULT_SAMPLE_RATE, MP3_DEFAULT_CHANNELS);
+            }
+        }
+        if (deviceReady) {
+            audio_syncDevicePause(false);
+        } else {
+            pthread_mutex_lock(&audioMutex);
+            audio_closeLocked();
+            pthread_mutex_unlock(&audioMutex);
+            audio_syncDevicePause(true);
+        }
+    } else {
+        audio_syncDevicePause(true);
+    }
 }
 
 void audio_play(const char *dir, const char *name, double position, bool askDuration) {
@@ -643,34 +956,27 @@ void audio_play(const char *dir, const char *name, double position, bool askDura
 
 void mp3_reader_init(void) {
     audio_dsp_init(&audioDsp);
+    activeSampleRate = MP3_DEFAULT_SAMPLE_RATE;
+    activeChannels = MP3_DEFAULT_CHANNELS;
+    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
+        SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
     if (mpg123_init() != MPG123_OK) {
         hal_writeLog("mp3_reader", "mpg123_init failed");
     } else {
-        int err = 0;
-        mpgPoolHandle = mpg123_new(NULL, &err);
-        if (mpgPoolHandle != NULL) {
-            mpg123_format_none(mpgPoolHandle);
-            mpg123_format(mpgPoolHandle, MP3_AUDIO_SAMPLE_RATE, MP3_AUDIO_CHANNELS, MPG123_ENC_SIGNED_16);
-        }
+        mpgPoolHandle = mp3_createDecoderHandle();
     }
-    SDL_AudioSpec want = {0};
-    want.freq = MP3_AUDIO_SAMPLE_RATE;
-    want.format = AUDIO_S16SYS;
-    want.channels = MP3_AUDIO_CHANNELS;
-    want.samples = MP3_AUDIO_BUFFER_SAMPLES;
-    want.callback = audio_callback;
-    want.userdata = NULL;
-    if (SDL_OpenAudio(&want, NULL) < 0) {
-        hal_writeLog("mp3_reader", "SDL_OpenAudio failed");
-    } else {
-        sdlAudioOpened = true;
-        sdlAudioPaused = true;
-        SDL_PauseAudio(1);
-    }
+    // Leave SDL audio hardware closed until playback actually starts (0 wakeups/s + DAC off on menu!).
+    sdlAudioOpened = false;
+    sdlAudioPaused = true;
+    sdlOpenedRate = 0;
+    sdlOpenedChannels = 0;
+    sdlOpenedSamples = 0;
+    sdlIdleTimerActive = false;
 }
 
 void mp3_reader_quit(void) {
-    audio_syncDevicePause(true);
+    audio_closeDeviceNow();
     pthread_mutex_lock(&audioMutex);
     audio_closeLocked();
     if (mpgPoolHandle != NULL) {
@@ -678,9 +984,5 @@ void mp3_reader_quit(void) {
         mpgPoolHandle = NULL;
     }
     pthread_mutex_unlock(&audioMutex);
-    if (sdlAudioOpened) {
-        SDL_CloseAudio();
-        sdlAudioOpened = false;
-    }
     mpg123_exit();
 }
