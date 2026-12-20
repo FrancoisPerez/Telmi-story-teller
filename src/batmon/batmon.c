@@ -143,12 +143,13 @@ void cleanup(void)
     }
 }
 
-void saveAxpResult(int percentage, int voltage_mv, int charging)
+void saveAxpResult(int percentage, int voltage_mv, int current_ma, int charging)
 {
     FILE *fp = fopen("/tmp/.axp_result", "w+");
     if (fp != NULL) {
-        fprintf(fp, "{\"battery\":%d, \"voltage\":%d, \"charging\":%d}",
-                percentage, voltage_mv, charging);
+        fprintf(fp,
+                "{\"battery\":%d, \"voltage\":%d, \"current_ma\":%d, \"charging\":%d}",
+                percentage, voltage_mv, current_ma, charging);
         fflush(fp);
         fsync(fileno(fp));
         fclose(fp);
@@ -157,7 +158,7 @@ void saveAxpResult(int percentage, int voltage_mv, int charging)
 
 void saveFakeAxpResult(int current_percentage)
 {
-    saveAxpResult(current_percentage, adc_value_g,
+    saveAxpResult(current_percentage, adc_value_g, 0,
                   current_percentage == 500 ? 3 : 0);
 }
 
@@ -189,8 +190,72 @@ int updateADCValue(int value)
     return value;
 }
 
-static int getBatPercMMP_fallback(void)
+int getBatPercMMP(void)
 {
+    // Zero-fork calibrated 1S LiPo gauge using AXP223 12-bit VBAT (0x78/0x79)
+    // and discharge current (0x7C/0x7D) ADCs + IR-drop OCV compensation.
+    // Raw AXP223 reg 0xB9 (and stock axp_test) are uncalibrated on MMP (354).
+    static int smoothed_pct = -1;
+    static int up_streak = 0;
+    static bool was_charging = false;
+
+    int r78 = axp_read(0x78);
+    int r79 = axp_read(0x79);
+    int r7c = axp_read(0x7C);
+    int r7d = axp_read(0x7D);
+    int status = axp_read(0x00);
+
+    if (r78 >= 0 && r79 >= 0 && r7c >= 0 && r7d >= 0 && status >= 0) {
+        int vbat_raw12 = ((r78 << 4) | (r79 & 0x0F));
+        int vbat_mv = (vbat_raw12 * 11) / 10;
+
+        if (vbat_mv >= 2500 && vbat_mv <= 5000) {
+            int idis_raw12 = ((r7c << 4) | (r7d & 0x0F));
+            int idis_ma = idis_raw12 / 2;
+            bool charging = (status & 0x04) != 0;
+
+            int ocv_mv = charging ? (vbat_mv - 80)
+                                  : (vbat_mv + (idis_ma * 150) / 1000);
+            int raw_pct = batmon_lipoMvToPercent(ocv_mv);
+
+            if (smoothed_pct < 0) {
+                smoothed_pct = raw_pct;
+                up_streak = 0;
+            } else if (charging) {
+                if (raw_pct > smoothed_pct) {
+                    int diff = raw_pct - smoothed_pct;
+                    smoothed_pct += (diff > 2) ? 2 : diff;
+                } else if (raw_pct < smoothed_pct && was_charging) {
+                    int diff = smoothed_pct - raw_pct;
+                    smoothed_pct -= (diff > 1) ? 1 : diff;
+                }
+                up_streak = 0;
+            } else {
+                if (raw_pct < smoothed_pct) {
+                    int diff = smoothed_pct - raw_pct;
+                    smoothed_pct -= (diff > 2) ? 2 : diff;
+                    up_streak = 0;
+                } else if (raw_pct >= smoothed_pct + 5) {
+                    up_streak++;
+                    if (up_streak >= 2) {
+                        smoothed_pct += 1;
+                        up_streak = 0;
+                    }
+                } else {
+                    up_streak = 0;
+                }
+            }
+
+            if (smoothed_pct < 0) smoothed_pct = 0;
+            if (smoothed_pct > 100) smoothed_pct = 100;
+            was_charging = charging;
+
+            saveAxpResult(smoothed_pct, vbat_mv, idis_ma, charging ? 3 : 0);
+            return smoothed_pct;
+        }
+    }
+
+    // Fallback if I2C read fails or voltage is out of valid range
     char buf[100] = "";
     int battery_number = 0;
 
@@ -202,32 +267,6 @@ static int getBatPercMMP_fallback(void)
     sscanf(buf, "{\"battery\":%d, \"voltage\":%*d, \"charging\":%*d}", &battery_number);
 
     return battery_number;
-}
-
-int getBatPercMMP(void)
-{
-    // Direct AXP223 fuel-gauge I2C read (reg 0xB9: bit 7 = valid, bits 6:0 = 0..100%).
-    // Eliminates the 240x/hr fork+exec of ./axp_test on MIYOO354 and MIYOO285.
-    int raw_fg = axp_read(0xB9);
-    if (raw_fg >= 0 && (raw_fg & 0x80) != 0) {
-        int percentage = raw_fg & 0x7F;
-        if (percentage <= 100) {
-            int voltage_mv = 0;
-            int r78 = axp_read(0x78);
-            int r79 = axp_read(0x79);
-            if (r78 >= 0 && r79 >= 0) {
-                int raw12 = ((r78 << 4) | (r79 & 0x0F));
-                voltage_mv = (raw12 * 11) / 10;
-            }
-            int r00 = axp_read(0x00);
-            int charging = (r00 >= 0 && (r00 & 0x04) != 0) ? 3 : 0;
-            saveAxpResult(percentage, voltage_mv, charging);
-            return percentage;
-        }
-    }
-
-    // Automatic fallback to stock binary if I2C read fails or fuel gauge not yet valid
-    return getBatPercMMP_fallback();
 }
 
 int batteryPercentage(int value)

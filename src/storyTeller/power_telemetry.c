@@ -8,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef PLATFORM_MIYOOMINI
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <sys/ioctl.h>
+#endif
+
 #include "hal_paths.h"
 #include "time_util.h"
 
@@ -96,6 +102,13 @@ static int pt_readCpu1Online(void) {
 
 static int pt_readPwmDutyCycle(void) {
 #ifdef PLATFORM_MIYOOMINI
+    int enabled = -1;
+    if (pt_readSysfsInt("/sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/enable", &enabled) ||
+        pt_readSysfsInt("/sys/class/pwm/pwmchip0/pwm0/enable", &enabled)) {
+        if (enabled == 0) {
+            return 0;
+        }
+    }
     int val = -1;
     if (pt_readSysfsInt("/sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/duty_cycle", &val)) {
         return val;
@@ -107,6 +120,131 @@ static int pt_readPwmDutyCycle(void) {
 #else
     return -1;
 #endif
+}
+
+int power_telemetry_parseAxpVoltageMv(const char *axpJson) {
+    if (axpJson == NULL) {
+        return -1;
+    }
+    const char *p = strstr(axpJson, "\"voltage\"");
+    if (p == NULL) {
+        return -1;
+    }
+    p += 9; // strlen("\"voltage\"")
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *end = NULL;
+    long val = strtol(p, &end, 10);
+    if (end == p || val <= 0 || val > 100000L) {
+        return -1;
+    }
+    return (int) val;
+}
+
+int power_telemetry_parseAxpCurrentMa(const char *axpJson) {
+    if (axpJson == NULL) {
+        return -1;
+    }
+    const char *p = strstr(axpJson, "\"current_ma\"");
+    if (p == NULL) {
+        return -1;
+    }
+    p += 12; // strlen("\"current_ma\"")
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *end = NULL;
+    long val = strtol(p, &end, 10);
+    if (end == p || val < 0L || val > 10000L) {
+        return -1;
+    }
+    return (int) val;
+}
+
+#ifdef PLATFORM_MIYOOMINI
+static int pt_axpReadReg(int fd, uint8_t reg) {
+    struct i2c_msg msg[2];
+    struct i2c_rdwr_ioctl_data packets;
+    uint8_t val = 0;
+
+    msg[0].addr = 0x34;
+    msg[0].flags = 0;
+    msg[0].len = 1;
+    msg[0].buf = &reg;
+    msg[1].addr = 0x34;
+    msg[1].flags = I2C_M_RD;
+    msg[1].len = 1;
+    msg[1].buf = &val;
+
+    packets.nmsgs = 2;
+    packets.msgs = msg;
+    if (ioctl(fd, I2C_RDWR, &packets) < 0) {
+        return -1;
+    }
+    return (int) val;
+}
+#endif
+
+bool power_telemetry_getLivePower(int *vbatMv, int *idisMa, int *powerMw) {
+    if (vbatMv != NULL) *vbatMv = -1;
+    if (idisMa != NULL) *idisMa = -1;
+    if (powerMw != NULL) *powerMw = -1;
+
+#ifdef PLATFORM_MIYOOMINI
+    int fd = open("/dev/i2c-1", O_RDWR);
+    if (fd >= 0) {
+        (void) ioctl(fd, I2C_TIMEOUT, 5);
+        (void) ioctl(fd, I2C_RETRIES, 1);
+        int r78 = pt_axpReadReg(fd, 0x78);
+        int r79 = pt_axpReadReg(fd, 0x79);
+        int r7c = pt_axpReadReg(fd, 0x7C);
+        int r7d = pt_axpReadReg(fd, 0x7D);
+        close(fd);
+
+        if (r78 >= 0 && r79 >= 0 && r7c >= 0 && r7d >= 0) {
+            int vbat = (((r78 << 4) | (r79 & 0x0F)) * 11) / 10;
+            if (vbat >= 2500 && vbat <= 5000) {
+                int idis = ((r7c << 4) | (r7d & 0x0F)) / 2;
+                int mw = (vbat * idis + 500) / 1000;
+                if (vbatMv != NULL) *vbatMv = vbat;
+                if (idisMa != NULL) *idisMa = idis;
+                if (powerMw != NULL) *powerMw = mw;
+                return true;
+            }
+        }
+    }
+#endif
+
+    char buf[256];
+    if (!pt_readSysfsStr("/tmp/.axp_result", buf, sizeof(buf))) {
+        return false;
+    }
+    int vbat = power_telemetry_parseAxpVoltageMv(buf);
+    if (vbat <= 0) {
+        return false;
+    }
+    int idis = power_telemetry_parseAxpCurrentMa(buf);
+    if (vbatMv != NULL) *vbatMv = vbat;
+    if (idis >= 0) {
+        if (idisMa != NULL) *idisMa = idis;
+        if (powerMw != NULL) *powerMw = (vbat * idis + 500) / 1000;
+    }
+    return true;
 }
 
 bool power_telemetry_parseProcStatTicks(const char *statLine, unsigned long long *outTicks) {
@@ -377,6 +515,27 @@ size_t power_telemetry_formatLine(const PowerTelemetrySample *sample,
         snprintf(batBuf, sizeof(batBuf), "na");
     }
 
+    char vbatBuf[24];
+    if (sample->batteryVoltageMv > 0) {
+        snprintf(vbatBuf, sizeof(vbatBuf), "%dmV", sample->batteryVoltageMv);
+    } else {
+        snprintf(vbatBuf, sizeof(vbatBuf), "na");
+    }
+
+    char maBuf[24];
+    if (sample->batteryCurrentMa >= 0) {
+        snprintf(maBuf, sizeof(maBuf), "%dmA", sample->batteryCurrentMa);
+    } else {
+        snprintf(maBuf, sizeof(maBuf), "na");
+    }
+
+    char mwBuf[24];
+    if (sample->batteryPowerMw >= 0) {
+        snprintf(mwBuf, sizeof(mwBuf), "%dmW", sample->batteryPowerMw);
+    } else {
+        snprintf(mwBuf, sizeof(mwBuf), "na");
+    }
+
     char cpuBuf[24];
     if (sample->cpuPercentTenths >= 0) {
         snprintf(cpuBuf, sizeof(cpuBuf), "%d.%d%%",
@@ -387,7 +546,7 @@ size_t power_telemetry_formatLine(const PowerTelemetrySample *sample,
 
     int written = snprintf(
         out, outSize,
-        "t=%lu scr=%s state=%s freq=%s gov=%s cpu1=%s pwm=%s bat=%s cpu=%s ticks=%llu irqs=%llu irqs_s=%lu.%lu",
+        "t=%lu scr=%s state=%s freq=%s gov=%s cpu1=%s pwm=%s bat=%s vbat=%s ma=%s mw=%s cpu=%s ticks=%llu irqs=%llu irqs_s=%lu.%lu",
         sample->monotonicSec,
         scrStr,
         stateStr,
@@ -396,6 +555,9 @@ size_t power_telemetry_formatLine(const PowerTelemetrySample *sample,
         cpu1Buf,
         pwmBuf,
         batBuf,
+        vbatBuf,
+        maBuf,
+        mwBuf,
         cpuBuf,
         sample->procTickDelta,
         sample->irqDelta,
@@ -418,6 +580,365 @@ static void pt_ensureLogDir(void) {
     (void) mkdir(dirPath, 0777);
     hal_path(dirPath, sizeof(dirPath), ".tmp_update/logs");
     (void) mkdir(dirPath, 0777);
+}
+
+static void pt_ensureConfigDir(void) {
+    char dirPath[512];
+    hal_path(dirPath, sizeof(dirPath), ".tmp_update");
+    (void) mkdir(dirPath, 0777);
+    hal_path(dirPath, sizeof(dirPath), ".tmp_update/config");
+    (void) mkdir(dirPath, 0777);
+}
+
+static bool pt_parseUint64Token(const char *s, size_t len, uint64_t *outVal) {
+    if (s == NULL || len == 0 || outVal == NULL) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (!isdigit((unsigned char) s[i])) {
+            return false;
+        }
+        v = v * 10ULL + (uint64_t) (s[i] - '0');
+    }
+    *outVal = v;
+    return true;
+}
+
+static bool pt_parseDoubleToken(const char *s, size_t len, double *outVal) {
+    if (s == NULL || len == 0 || len >= 64 || outVal == NULL) {
+        return false;
+    }
+    char buf[64];
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    if (end != buf + len || v < 0.0) {
+        return false;
+    }
+    *outVal = v;
+    return true;
+}
+
+bool power_telemetry_parseLogText(const char *text, PowerTelemetrySummary *out) {
+    if (text == NULL || out == NULL) {
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->startBat = -1;
+    out->endBat = -1;
+
+    bool hasPrevT = false;
+    uint64_t prevT = 0;
+    uint64_t totalDurSec = 0;
+
+    uint64_t onFreqSum = 0;
+    int onFreqCount = 0;
+    uint64_t offFreqSum = 0;
+    int offFreqCount = 0;
+    double onIrqsSum = 0.0;
+    int onIrqsCount = 0;
+    double offIrqsSum = 0.0;
+    int offIrqsCount = 0;
+    uint64_t onMwSum = 0;
+    int onMwCount = 0;
+    uint64_t offMwSum = 0;
+    int offMwCount = 0;
+
+    const char *p = text;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        const char *lineEnd = (nl != NULL) ? nl : (p + strlen(p));
+
+        bool hasT = false;
+        uint64_t tVal = 0;
+        bool hasScr = false;
+        bool scrOn = false;
+        bool hasFreq = false;
+        uint64_t freqVal = 0;
+        bool hasBat = false;
+        int batVal = -1;
+        bool hasIrqs = false;
+        double irqsVal = 0.0;
+        bool hasMw = false;
+        uint64_t mwVal = 0;
+
+        const char *cur = p;
+        while (cur < lineEnd) {
+            while (cur < lineEnd && isspace((unsigned char) *cur)) {
+                cur++;
+            }
+            if (cur >= lineEnd) {
+                break;
+            }
+            const char *tokStart = cur;
+            while (cur < lineEnd && !isspace((unsigned char) *cur)) {
+                cur++;
+            }
+            size_t tokLen = (size_t) (cur - tokStart);
+            const char *eq = (const char *) memchr(tokStart, '=', tokLen);
+            if (eq == NULL || eq == tokStart || eq + 1 >= cur) {
+                continue;
+            }
+            size_t keyLen = (size_t) (eq - tokStart);
+            const char *valStart = eq + 1;
+            size_t valLen = (size_t) (cur - valStart);
+
+            if (keyLen == 1 && tokStart[0] == 't') {
+                if (pt_parseUint64Token(valStart, valLen, &tVal)) {
+                    hasT = true;
+                }
+            } else if (keyLen == 3 && memcmp(tokStart, "scr", 3) == 0) {
+                if (valLen == 2 && memcmp(valStart, "on", 2) == 0) {
+                    hasScr = true;
+                    scrOn = true;
+                } else if (valLen == 3 && memcmp(valStart, "off", 3) == 0) {
+                    hasScr = true;
+                    scrOn = false;
+                }
+            } else if (keyLen == 4 && memcmp(tokStart, "freq", 4) == 0) {
+                if (pt_parseUint64Token(valStart, valLen, &freqVal)) {
+                    hasFreq = true;
+                }
+            } else if (keyLen == 3 && memcmp(tokStart, "bat", 3) == 0) {
+                size_t numLen = valLen;
+                if (numLen > 0 && valStart[numLen - 1] == '%') {
+                    numLen--;
+                }
+                uint64_t b = 0;
+                if (pt_parseUint64Token(valStart, numLen, &b) && b <= 100ULL) {
+                    hasBat = true;
+                    batVal = (int) b;
+                }
+            } else if (keyLen == 6 && memcmp(tokStart, "irqs_s", 6) == 0) {
+                if (pt_parseDoubleToken(valStart, valLen, &irqsVal)) {
+                    hasIrqs = true;
+                }
+            } else if (keyLen == 2 && memcmp(tokStart, "mw", 2) == 0) {
+                size_t numLen = valLen;
+                if (numLen >= 2 && valStart[numLen - 2] == 'm' && valStart[numLen - 1] == 'W') {
+                    numLen -= 2;
+                }
+                uint64_t mw = 0;
+                if (pt_parseUint64Token(valStart, numLen, &mw) && mw > 0ULL && mw <= 100000ULL) {
+                    hasMw = true;
+                    mwVal = mw;
+                }
+            }
+        }
+
+        if (hasT && hasScr) {
+            out->sampleCount++;
+            if (hasPrevT && tVal >= prevT) {
+                totalDurSec += (tVal - prevT);
+            }
+            prevT = tVal;
+            hasPrevT = true;
+
+            if (hasBat) {
+                if (out->startBat < 0) {
+                    out->startBat = batVal;
+                }
+                out->endBat = batVal;
+            }
+
+            if (scrOn) {
+                out->screenOnSamples++;
+                if (hasFreq) {
+                    onFreqSum += freqVal;
+                    onFreqCount++;
+                }
+                if (hasIrqs) {
+                    onIrqsSum += irqsVal;
+                    onIrqsCount++;
+                }
+                if (hasMw) {
+                    onMwSum += mwVal;
+                    onMwCount++;
+                }
+            } else {
+                out->screenOffSamples++;
+                if (hasFreq) {
+                    offFreqSum += freqVal;
+                    offFreqCount++;
+                }
+                if (hasIrqs) {
+                    offIrqsSum += irqsVal;
+                    offIrqsCount++;
+                }
+                if (hasMw) {
+                    offMwSum += mwVal;
+                    offMwCount++;
+                }
+            }
+        }
+
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+
+    if (out->sampleCount == 0) {
+        return false;
+    }
+
+    out->durationSec = (totalDurSec > (uint64_t) UINT32_MAX) ? UINT32_MAX : (uint32_t) totalDurSec;
+
+    if (out->startBat >= 0 && out->endBat >= 0 && out->durationSec > 0) {
+        float delta = (float) (out->startBat - out->endBat);
+        out->drainPctPerHr = (delta > 0.0f) ? (delta * 3600.0f / (float) out->durationSec) : 0.0f;
+    }
+
+    if (onFreqCount > 0) {
+        out->avgScreenOnFreqKhz =
+            (uint32_t) ((onFreqSum + (uint64_t) (onFreqCount / 2)) / (uint64_t) onFreqCount);
+    }
+    if (offFreqCount > 0) {
+        out->avgScreenOffFreqKhz =
+            (uint32_t) ((offFreqSum + (uint64_t) (offFreqCount / 2)) / (uint64_t) offFreqCount);
+    }
+    if (onIrqsCount > 0) {
+        out->avgScreenOnIrqs = (float) (onIrqsSum / (double) onIrqsCount);
+    }
+    if (offIrqsCount > 0) {
+        out->avgScreenOffIrqs = (float) (offIrqsSum / (double) offIrqsCount);
+    }
+    if (onMwCount > 0) {
+        out->avgScreenOnMw =
+            (int) ((onMwSum + (uint64_t) (onMwCount / 2)) / (uint64_t) onMwCount);
+    }
+    if (offMwCount > 0) {
+        out->avgScreenOffMw =
+            (int) ((offMwSum + (uint64_t) (offMwCount / 2)) / (uint64_t) offMwCount);
+    }
+
+    return true;
+}
+
+bool power_telemetry_readSummary(PowerTelemetrySummary *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->startBat = -1;
+    out->endBat = -1;
+
+    char logPath[512];
+    hal_path(logPath, sizeof(logPath), ".tmp_update/logs/power.log");
+    FILE *fp = fopen(logPath, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long fileSize = ftell(fp);
+    if (fileSize <= 0) {
+        fclose(fp);
+        return false;
+    }
+
+    const long maxBytes = 512L * 1024L;
+    long readSize = fileSize;
+    bool truncatedHead = false;
+    if (fileSize > maxBytes) {
+        readSize = maxBytes;
+        truncatedHead = true;
+        if (fseek(fp, fileSize - maxBytes, SEEK_SET) != 0) {
+            fclose(fp);
+            return false;
+        }
+    } else {
+        if (fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp);
+            return false;
+        }
+    }
+
+    char *buf = (char *) malloc((size_t) readSize + 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t) readSize, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    const char *parseStart = buf;
+    if (truncatedHead) {
+        const char *firstNl = strchr(buf, '\n');
+        if (firstNl != NULL) {
+            parseStart = firstNl + 1;
+        }
+    }
+
+    bool ok = power_telemetry_parseLogText(parseStart, out);
+    free(buf);
+    return ok;
+}
+
+void power_telemetry_getLiveCpu(uint32_t *curFreqKhz, char *govOut, size_t govSize) {
+    if (curFreqKhz != NULL) {
+        int freq = pt_readCpuFreqKhz();
+        *curFreqKhz = (freq > 0) ? (uint32_t) freq : 0u;
+    }
+    if (govOut != NULL && govSize > 0) {
+        pt_readGovernor(govOut, govSize);
+    }
+}
+
+bool power_telemetry_setPowerLogEnabled(bool enabled) {
+    char flagPath[512];
+    hal_path(flagPath, sizeof(flagPath), ".tmp_update/config/.powerlog");
+
+    if (enabled) {
+        pt_ensureConfigDir();
+        FILE *fp = fopen(flagPath, "w");
+        if (fp == NULL) {
+            return false;
+        }
+        fclose(fp);
+        if (!pt_enabled) {
+            power_telemetry_init();
+        }
+        return pt_enabled;
+    }
+
+    (void) remove(flagPath);
+    if (access(flagPath, F_OK) == 0) {
+        return false;
+    }
+    power_telemetry_shutdown();
+    return true;
+}
+
+bool power_telemetry_isLoggingEnabled(void) {
+    char flagPath[512];
+    hal_path(flagPath, sizeof(flagPath), ".tmp_update/config/.logging");
+    return access(flagPath, F_OK) == 0;
+}
+
+bool power_telemetry_setLoggingEnabled(bool enabled) {
+    char flagPath[512];
+    hal_path(flagPath, sizeof(flagPath), ".tmp_update/config/.logging");
+
+    if (enabled) {
+        pt_ensureConfigDir();
+        FILE *fp = fopen(flagPath, "w");
+        if (fp == NULL) {
+            return false;
+        }
+        fclose(fp);
+        return true;
+    }
+
+    (void) remove(flagPath);
+    return access(flagPath, F_OK) != 0;
 }
 
 void power_telemetry_shutdown(void) {
@@ -481,6 +1002,12 @@ void power_telemetry_tick(bool screenOn, PowerPlayState playState, int batteryPc
     sample.cpu1Online = pt_readCpu1Online();
     sample.pwmDutyCycle = pt_readPwmDutyCycle();
     sample.batteryPct = batteryPct;
+    sample.batteryVoltageMv = -1;
+    sample.batteryCurrentMa = -1;
+    sample.batteryPowerMw = -1;
+    (void) power_telemetry_getLivePower(&sample.batteryVoltageMv,
+                                        &sample.batteryCurrentMa,
+                                        &sample.batteryPowerMw);
     sample.cpuPercentTenths = -1;
     sample.procTickDelta = 0ULL;
     sample.irqDelta = 0ULL;

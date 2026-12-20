@@ -67,6 +67,7 @@ main() {
 
     flash_telmi_logo
 
+    start_power_xray
     launch_storyteller
 
     while true; do
@@ -133,6 +134,98 @@ flash_telmi_logo() {
     fi
 }
 
+start_power_xray() {
+    if [ ! -f "$sysdir/config/.powerlog" ]; then
+        return
+    fi
+    (
+        sleep 90
+        mkdir -p "$sysdir/logs"
+        out="$sysdir/logs/hw_snapshot.txt"
+        {
+            echo "=== UPTIME & CPU ==="
+            for f in \
+                /proc/uptime \
+                /sys/devices/system/cpu/online \
+                /sys/devices/system/cpu/possible \
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq \
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_governor \
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq \
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq \
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+            do
+                if [ -r "$f" ]; then
+                    echo "$f: $(cat "$f" 2>/dev/null)"
+                else
+                    echo "$f: (unavailable)"
+                fi
+            done
+
+            echo ""
+            echo "=== PWM & DISPLAY ==="
+            for f in \
+                /sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/enable \
+                /sys/devices/soc0/soc/1f003400.pwm/pwm/pwmchip0/pwm0/duty_cycle \
+                /sys/class/pwm/pwmchip0/pwm0/enable \
+                /sys/class/pwm/pwmchip0/pwm0/duty_cycle \
+                /sys/class/graphics/fb0/blank
+            do
+                if [ -r "$f" ]; then
+                    echo "$f: $(cat "$f" 2>/dev/null)"
+                else
+                    echo "$f: (unavailable)"
+                fi
+            done
+
+            echo ""
+            echo "=== NETWORK & MODULES ==="
+            echo "--- lsmod ---"
+            lsmod 2>/dev/null
+            echo "--- ifconfig -a ---"
+            ifconfig -a 2>/dev/null
+            echo "--- /sys/class/net ---"
+            ls -la /sys/class/net 2>/dev/null
+
+            echo ""
+            echo "=== PROCESSES & TOP ==="
+            echo "--- ps ---"
+            ps 2>/dev/null
+            echo "--- top -bn1 ---"
+            top -bn1 2>/dev/null | head -n 30
+
+            echo ""
+            echo "=== CPU & IRQ 5-SECOND DELTA ==="
+            echo "--- T0 /proc/stat ---"
+            head -n 4 /proc/stat 2>/dev/null
+            echo "--- T0 /proc/interrupts ---"
+            cat /proc/interrupts 2>/dev/null
+            sleep 5
+            echo "--- T1 (+5s) /proc/stat ---"
+            head -n 4 /proc/stat 2>/dev/null
+            echo "--- T1 (+5s) /proc/interrupts ---"
+            cat /proc/interrupts 2>/dev/null
+
+            if [ "$DEVICE_ID" = "$MODEL_MMP" ] || [ "$DEVICE_ID" = "$MODEL_MMF" ]; then
+                echo ""
+                echo "=== AXP223 PMIC REGISTERS ==="
+                for reg in 00 01 10 12 13 21 78 79 7A 7B 7C 7D 82 B9; do
+                    echo "0x$reg: $($sysdir/bin/axp "$reg" 2>&1)"
+                done
+                echo "/tmp/.axp_result: $(cat /tmp/.axp_result 2>/dev/null)"
+                echo "/tmp/percBat: $(cat /tmp/percBat 2>/dev/null)"
+            fi
+
+            echo ""
+            echo "=== MI MODULES ==="
+            echo "--- mi_disp0 ---"
+            cat /proc/mi_modules/mi_disp/mi_disp0 2>/dev/null | head -n 40
+            echo "--- mi_ao0 ---"
+            cat /proc/mi_modules/mi_ao/mi_ao0 2>/dev/null | head -n 40
+        } > "$out" 2>&1
+        sync
+    ) &
+}
+
 launch_storyteller() {
     log "\n:: Launch Story Teller"
     cd $sysdir
@@ -188,7 +281,7 @@ disable_wifi() {
     if [ -d /sys/class/net/wlan0 ]; then
         ifconfig wlan0 down 2> /dev/null
     fi
-    for mod in 8188fu 8821cs rtl8188fu; do
+    for mod in 8188fu 8821cs rtl8188fu usb_storage sd_mod ehci_hcd; do
         if grep -q "^${mod} " /proc/modules 2> /dev/null; then
             rmmod "$mod" 2> /dev/null
         fi
