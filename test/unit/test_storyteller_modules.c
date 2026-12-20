@@ -15,11 +15,16 @@
 #include "music_meta.h"
 #include "nodes_index.h"
 #include "power_telemetry.h"
+#include "recent_store.h"
 #include "thumb_cache.h"
 #include "time_util.h"
 #include "ui_anim.h"
 #include "cjson/cJSON.h"
 #include "system/system.h"
+
+#define BATMON_CURVE_ONLY
+#include "../../src/batmon/batmon.h"
+#undef BATMON_CURVE_ONLY
 
 static const char *test_tmpDir(void) {
     const char *env = getenv("TMPDIR");
@@ -436,7 +441,117 @@ static void test_parameters(void) {
     assert(!parameters_getNightModeWarmAudio());
     assert(parameters_getNightModeRememberPlaylist());
     assert(!parameters_getHapticFeedback());
+    assert(parameters_getHapticMode() == HAPTIC_OFF);
     assert(!parameters_getUiAnimations());
+    remove(pFile);
+
+    // Wave 4: HapticMode default HAPTIC_CONFIRM_ONLY, backwards-compat bool/str/int parsing,
+    // audioAutoPlayLimit default 2 & setter, runtime setters & atomic parameters_saveToPath()
+    parameters_resetDefaults();
+    assert(parameters_getHapticMode() == HAPTIC_CONFIRM_ONLY);
+    assert(parameters_getHapticFeedback());
+    assert(parameters_getAutoPlayLimit() == 2);
+    assert(parameters_getLanguage() == UI_LANG_FR);
+
+    // Language parsing: default FR when absent, case-insensitive "en"/"EN" and "fr"/"FR"
+    const struct {
+        const char *json;
+        UiLanguage expectedLang;
+    } langCases[] = {
+        {"{}", UI_LANG_FR},
+        {"{\"language\": \"en\"}", UI_LANG_EN},
+        {"{\"language\": \"EN\"}", UI_LANG_EN},
+        {"{\"language\": \"fr\"}", UI_LANG_FR},
+        {"{\"language\": \"FR\"}", UI_LANG_FR},
+        {"{\"language\": \"de\"}", UI_LANG_FR},
+    };
+    for (size_t i = 0; i < sizeof(langCases) / sizeof(langCases[0]); ++i) {
+        fp = fopen(pFile, "w");
+        assert(fp != NULL);
+        fputs(langCases[i].json, fp);
+        fclose(fp);
+
+        parameters_resetDefaults();
+        parameters_initFromPath(pFile);
+        assert(parameters_getLanguage() == langCases[i].expectedLang);
+    }
+
+    const struct {
+        const char *jsonVal;
+        HapticMode expectedMode;
+        bool expectedBool;
+    } hapticCases[] = {
+        {"false", HAPTIC_OFF, false},
+        {"true", HAPTIC_FULL, true},
+        {"\"off\"", HAPTIC_OFF, false},
+        {"\"confirm\"", HAPTIC_CONFIRM_ONLY, true},
+        {"\"full\"", HAPTIC_FULL, true},
+        {"0", HAPTIC_OFF, false},
+        {"1", HAPTIC_CONFIRM_ONLY, true},
+        {"2", HAPTIC_FULL, true},
+    };
+    for (size_t i = 0; i < sizeof(hapticCases) / sizeof(hapticCases[0]); ++i) {
+        fp = fopen(pFile, "w");
+        assert(fp != NULL);
+        fprintf(fp, "{\"hapticFeedback\": %s, \"unknownUserField\": 1234}", hapticCases[i].jsonVal);
+        fclose(fp);
+
+        parameters_resetDefaults();
+        parameters_initFromPath(pFile);
+        assert(parameters_getHapticMode() == hapticCases[i].expectedMode);
+        assert(parameters_getHapticFeedback() == hapticCases[i].expectedBool);
+    }
+
+    parameters_setAudioVolumeMax(0.4);
+    parameters_setAudioVolumeStartup(0.9); // clamped to <= max
+    assert(parameters_getAudioVolumeMax() == 10);
+    assert(parameters_getAudioVolumeStartup() == 10);
+    parameters_setAudioVolumeStartup(0.01); // clamped to 0.05 -> 1
+    assert(parameters_getAudioVolumeStartup() == 1);
+    parameters_setAudioAutoLevel(false);
+    parameters_setNightModeWarmAudio(false);
+    parameters_setScreenOnInactivityTime(90);
+    parameters_setScreenOffInactivityTime(240);
+    parameters_setHapticMode(HAPTIC_OFF);
+    parameters_setAutoPlayLimit(-1);
+    parameters_setLanguage(UI_LANG_EN);
+    assert(parameters_saveToPath(pFile));
+
+    parameters_resetDefaults();
+    assert(parameters_getLanguage() == UI_LANG_FR);
+    parameters_initFromPath(pFile);
+    assert(parameters_getAudioVolumeMax() == 10);
+    assert(parameters_getAudioVolumeStartup() == 1);
+    assert(!parameters_getAudioAutoLevel());
+    assert(!parameters_getNightModeWarmAudio());
+    assert(parameters_getScreenOnInactivityTime() == 90);
+    assert(parameters_getScreenOffInactivityTime() == 240);
+    assert(parameters_getHapticMode() == HAPTIC_OFF);
+    assert(parameters_getAutoPlayLimit() == -1);
+    assert(parameters_getLanguage() == UI_LANG_EN);
+
+    fp = fopen(pFile, "r");
+    assert(fp != NULL);
+    char savedJson[2048] = {0};
+    size_t savedLen = fread(savedJson, 1, sizeof(savedJson) - 1, fp);
+    fclose(fp);
+    assert(savedLen > 0);
+    cJSON *savedRoot = cJSON_Parse(savedJson);
+    assert(savedRoot != NULL);
+    cJSON *preserved = cJSON_GetObjectItem(savedRoot, "unknownUserField");
+    assert(preserved != NULL && (int) cJSON_GetNumberValue(preserved) == 1234);
+    cJSON *savedLang = cJSON_GetObjectItem(savedRoot, "language");
+    assert(savedLang != NULL && cJSON_IsString(savedLang) &&
+           strcmp(cJSON_GetStringValue(savedLang), "en") == 0);
+    cJSON_Delete(savedRoot);
+
+    // Round-trip back to French ("fr")
+    parameters_setLanguage(UI_LANG_FR);
+    assert(parameters_saveToPath(pFile));
+    parameters_resetDefaults();
+    parameters_setLanguage(UI_LANG_EN);
+    parameters_initFromPath(pFile);
+    assert(parameters_getLanguage() == UI_LANG_FR);
     remove(pFile);
 }
 
@@ -753,6 +868,9 @@ static void test_power_telemetry(void) {
     s.cpu1Online = 0;
     s.pwmDutyCycle = 0;
     s.batteryPct = 85;
+    s.batteryVoltageMv = 3980;
+    s.batteryCurrentMa = 181;
+    s.batteryPowerMw = 720;
     s.cpuPercentTenths = 42;
     s.procTickDelta = 252;
     s.irqDelta = 4120;
@@ -761,7 +879,7 @@ static void test_power_telemetry(void) {
     char line[256];
     assert(power_telemetry_formatLine(&s, line, sizeof(line)) > 0);
     assert(strcmp(line,
-                  "t=120 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=85% cpu=4.2% ticks=252 irqs=4120 irqs_s=68.7") == 0);
+                  "t=120 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=85% vbat=3980mV ma=181mA mw=720mW cpu=4.2% ticks=252 irqs=4120 irqs_s=68.7") == 0);
 
     memset(&s, 0, sizeof(s));
     s.monotonicSec = 60;
@@ -771,10 +889,51 @@ static void test_power_telemetry(void) {
     s.cpu1Online = -1;
     s.pwmDutyCycle = -1;
     s.batteryPct = 500;
+    s.batteryVoltageMv = -1;
+    s.batteryCurrentMa = -1;
+    s.batteryPowerMw = -1;
     s.cpuPercentTenths = -1;
     assert(power_telemetry_formatLine(&s, line, sizeof(line)) > 0);
     assert(strcmp(line,
-                  "t=60 scr=on state=idle freq=na gov=na cpu1=na pwm=na bat=CHG cpu=na ticks=0 irqs=0 irqs_s=0.0") == 0);
+                  "t=60 scr=on state=idle freq=na gov=na cpu1=na pwm=na bat=CHG vbat=na ma=na mw=na cpu=na ticks=0 irqs=0 irqs_s=0.0") == 0);
+
+    // 4b. AXP JSON voltage & current_ma parsers
+    assert(power_telemetry_parseAxpVoltageMv("{\"battery\":85, \"voltage\":3980, \"current_ma\":181, \"charging\":0}") == 3980);
+    assert(power_telemetry_parseAxpVoltageMv("{\"voltage\" : 4120}") == 4120);
+    assert(power_telemetry_parseAxpVoltageMv("{\"battery\":100, \"voltage\":0, \"charging\":3}") == -1);
+    assert(power_telemetry_parseAxpVoltageMv("{\"battery\":50}") == -1);
+    assert(power_telemetry_parseAxpVoltageMv("") == -1);
+    assert(power_telemetry_parseAxpVoltageMv(NULL) == -1);
+
+    assert(power_telemetry_parseAxpCurrentMa("{\"battery\":46, \"voltage\":3647, \"current_ma\":181, \"charging\":0}") == 181);
+    assert(power_telemetry_parseAxpCurrentMa("{\"current_ma\" : 0}") == 0);
+    assert(power_telemetry_parseAxpCurrentMa("{\"current_ma\": -5}") == -1);
+    assert(power_telemetry_parseAxpCurrentMa("{\"current_ma\": 99999}") == -1);
+    assert(power_telemetry_parseAxpCurrentMa("{\"battery\":50, \"voltage\":3800}") == -1);
+    assert(power_telemetry_parseAxpCurrentMa("") == -1);
+    assert(power_telemetry_parseAxpCurrentMa(NULL) == -1);
+
+    // 4c. Calibrated 1S LiPo voltage-to-percent curve (all knees + 3736mV + monotonicity)
+    assert(batmon_lipoMvToPercent(3000) == 0);
+    assert(batmon_lipoMvToPercent(3400) == 0);
+    assert(batmon_lipoMvToPercent(3520) == 5);
+    assert(batmon_lipoMvToPercent(3600) == 15);
+    assert(batmon_lipoMvToPercent(3680) == 30);
+    assert(batmon_lipoMvToPercent(3730) == 45);
+    assert(batmon_lipoMvToPercent(3790) == 60);
+    assert(batmon_lipoMvToPercent(3870) == 75);
+    assert(batmon_lipoMvToPercent(3960) == 88);
+    assert(batmon_lipoMvToPercent(4080) == 97);
+    assert(batmon_lipoMvToPercent(4150) == 100);
+    assert(batmon_lipoMvToPercent(4250) == 100);
+    int pct3736 = batmon_lipoMvToPercent(3736);
+    assert(pct3736 >= 46 && pct3736 <= 47);
+    int prevPct = 0;
+    for (int mv = 3350; mv <= 4200; ++mv) {
+        int curPct = batmon_lipoMvToPercent(mv);
+        assert(curPct >= prevPct && curPct <= 100);
+        prevPct = curPct;
+    }
 
     // 5. Opt-in .powerlog gating & 60s flush lifecycle
     char root[512], tmpUpdate[560], cfgDir[580], flagFile[620], logFile[620], logsDir[580];
@@ -837,6 +996,112 @@ static void test_power_telemetry(void) {
     rmdir(cfgDir);
     rmdir(tmpUpdate);
     rmdir(root);
+
+    // 6. Wave 4: power_telemetry_parseLogText() (empty, 1 sample, multi-sample avg & drain)
+    PowerTelemetrySummary sum;
+    assert(!power_telemetry_parseLogText(NULL, &sum));
+    assert(!power_telemetry_parseLogText("", &sum));
+    assert(!power_telemetry_parseLogText("not a valid telemetry line\n", &sum));
+
+    const char *oneSample =
+        "t=60 scr=on state=idle freq=800000 gov=ondemand cpu1=1 pwm=40 bat=88% cpu=1.5% ticks=90 irqs=600 irqs_s=50.0\n";
+    assert(power_telemetry_parseLogText(oneSample, &sum));
+    assert(sum.sampleCount == 1 && sum.durationSec == 0u);
+    assert(sum.startBat == 88 && sum.endBat == 88 && sum.drainPctPerHr == 0.0f);
+    assert(sum.screenOnSamples == 1 && sum.screenOffSamples == 0);
+    assert(sum.avgScreenOnFreqKhz == 800000u && fabsf(sum.avgScreenOnIrqs - 50.0f) < 0.01f);
+
+    const char *multiSample =
+        "t=60 scr=on state=idle freq=1000000 gov=ondemand cpu1=1 pwm=50 bat=CHG vbat=4180mV cpu=1.0% ticks=10 irqs=1000 irqs_s=100.0\n"
+        "t=120 scr=on state=play freq=800000 gov=ondemand cpu1=1 pwm=50 bat=90% vbat=4020mV cpu=5.0% ticks=300 irqs=4800 irqs_s=80.0\n"
+        "t=1920 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=85% cpu=3.0% ticks=180 irqs=2400 irqs_s=40.0\n"
+        "t=3720 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=80% vbat=na cpu=3.0% ticks=180 irqs=1200 irqs_s=20.0\n";
+    assert(power_telemetry_parseLogText(multiSample, &sum));
+    assert(sum.sampleCount == 4 && sum.durationSec == 3660u);
+    assert(sum.startBat == 90 && sum.endBat == 80);
+    assert(fabsf(sum.drainPctPerHr - (10.0f * 3600.0f / 3660.0f)) < 0.01f);
+    assert(sum.screenOnSamples == 2 && sum.screenOffSamples == 2);
+    assert(sum.avgScreenOnFreqKhz == 900000u && sum.avgScreenOffFreqKhz == 400000u);
+    assert(fabsf(sum.avgScreenOnIrqs - 90.0f) < 0.01f);
+    assert(fabsf(sum.avgScreenOffIrqs - 30.0f) < 0.01f);
+    assert(sum.avgScreenOnMw == 0 && sum.avgScreenOffMw == 0);
+
+    // 6b. power_telemetry_parseLogText() with ma=/mw= ammeter fields
+    const char *mwSamples =
+        "t=60 scr=on state=idle freq=1000000 gov=ondemand cpu1=1 pwm=50 bat=CHG vbat=4120mV ma=0mA mw=0mW cpu=1.0% ticks=10 irqs=1000 irqs_s=100.0\n"
+        "t=120 scr=on state=play freq=800000 gov=ondemand cpu1=1 pwm=50 bat=46% vbat=3647mV ma=181mA mw=660mW cpu=5.0% ticks=300 irqs=4800 irqs_s=80.0\n"
+        "t=180 scr=on state=play freq=800000 gov=ondemand cpu1=1 pwm=50 bat=45% vbat=3640mV ma=192mA mw=700mW cpu=5.0% ticks=300 irqs=4800 irqs_s=80.0\n"
+        "t=240 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=45% vbat=3690mV ma=85mA mw=314mW cpu=3.0% ticks=180 irqs=1200 irqs_s=20.0\n"
+        "t=300 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=44% vbat=3685mV ma=89mA mw=326mW cpu=3.0% ticks=180 irqs=1200 irqs_s=20.0\n"
+        "t=360 scr=off state=play freq=400000 gov=powersave cpu1=0 pwm=0 bat=44% vbat=na ma=na mw=na cpu=3.0% ticks=180 irqs=1200 irqs_s=20.0\n";
+    assert(power_telemetry_parseLogText(mwSamples, &sum));
+    assert(sum.sampleCount == 6 && sum.durationSec == 300u);
+    assert(sum.avgScreenOnMw == 680);
+    assert(sum.avgScreenOffMw == 320);
+}
+
+static void test_recent_store(void) {
+    char root[512], savesDir[560], recentFile[600], customPath[600];
+    snprintf(root, sizeof(root), "%s/telmi_unit_recent_%d", test_tmpDir(), (int) getpid());
+    snprintf(savesDir, sizeof(savesDir), "%s/Saves", root);
+    snprintf(recentFile, sizeof(recentFile), "%s/.recent", savesDir);
+    snprintf(customPath, sizeof(customPath), "%s/telmi_unit_recent_custom.txt", test_tmpDir());
+    mkdir(root, 0777);
+    hal_setRootPathOverride(root);
+
+    recent_store_clear();
+    assert(recent_store_count() == 0);
+    assert(recent_store_get(0) == NULL);
+    assert(!recent_store_contains("alpha"));
+    assert(recent_store_rank("alpha") == -1);
+
+    // Invalid keys rejected
+    assert(!recent_store_record(NULL));
+    assert(!recent_store_record(""));
+    assert(!recent_store_record("bad\nline"));
+
+    // LRU ordering + deduplication
+    assert(recent_store_record("story-a"));
+    assert(recent_store_record("story-b"));
+    assert(recent_store_record("story-c"));
+    assert(recent_store_count() == 3);
+    assert(recent_store_rank("story-c") == 0);
+    assert(recent_store_rank("story-b") == 1);
+    assert(recent_store_rank("story-a") == 2);
+
+    assert(recent_store_record("story-a")); // promotes to MRU
+    assert(recent_store_count() == 3);
+    assert(strcmp(recent_store_get(0), "story-a") == 0);
+    assert(strcmp(recent_store_get(1), "story-c") == 0);
+    assert(strcmp(recent_store_get(2), "story-b") == 0);
+
+    // Max-16 eviction
+    for (int i = 0; i < 20; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "pack-%02d", i);
+        assert(recent_store_record(key));
+    }
+    assert(recent_store_count() == RECENT_STORE_MAX);
+    assert(strcmp(recent_store_get(0), "pack-19") == 0);
+    assert(strcmp(recent_store_get(RECENT_STORE_MAX - 1), "pack-04") == 0);
+    assert(!recent_store_contains("pack-03"));
+    assert(recent_store_rank("pack-19") == 0);
+    assert(recent_store_rank("pack-04") == RECENT_STORE_MAX - 1);
+
+    // Atomic save/load round-trip
+    assert(recent_store_saveToPath(customPath));
+    recent_store_clear();
+    assert(recent_store_count() == 0);
+    assert(recent_store_loadFromPath(customPath));
+    assert(recent_store_count() == RECENT_STORE_MAX);
+    assert(strcmp(recent_store_get(0), "pack-19") == 0);
+    assert(strcmp(recent_store_get(RECENT_STORE_MAX - 1), "pack-04") == 0);
+
+    hal_setRootPathOverride(NULL);
+    remove(customPath);
+    remove(recentFile);
+    rmdir(savesDir);
+    rmdir(root);
 }
 
 static void test_system_dvfs(void) {
@@ -893,7 +1158,8 @@ int main(void) {
     test_ui_anim();
     test_miyoo_fb();
     test_power_telemetry();
+    test_recent_store();
     test_system_dvfs();
-    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (13 suites)\n");
+    printf("ALL_REAL_MODULE_UNIT_TESTS_PASSED (14 suites)\n");
     return 0;
 }
