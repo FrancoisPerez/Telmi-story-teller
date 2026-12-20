@@ -37,5 +37,7 @@ bool app_isSurpriseShuffling(void);
 void app_toggleFavorite(void);
 void app_jumpNextFavorite(void);
 void app_jumpNextInProgress(void);
+void app_prevShelf(void);
+void app_nextShelf(void);
 
 #endif // STORYTELLER_APP_SELECTOR_H__

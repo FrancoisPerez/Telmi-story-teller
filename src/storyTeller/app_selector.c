@@ -330,6 +330,18 @@ void app_jumpNextInProgress(void) {
     }
 }
 
+void app_prevShelf(void) {
+    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+        stories_prevShelf();
+    }
+}
+
+void app_nextShelf(void) {
+    if (appOpened && (appIndex == APP_STORIES || appIndex == APP_NIGHTMODE)) {
+        stories_nextShelf();
+    }
+}
+
 void app_init(void) {
     char savePath[512];
     hal_path(savePath, sizeof(savePath), "Saves/.session");

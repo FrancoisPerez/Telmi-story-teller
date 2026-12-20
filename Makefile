@@ -158,6 +158,7 @@ test-unit:
 		$(SRC_DIR)/storyTeller/ui_anim.c \
 		$(SRC_DIR)/storyTeller/miyoo_fb.c \
 		$(SRC_DIR)/storyTeller/power_telemetry.c \
+		$(SRC_DIR)/storyTeller/recent_store.c \
 		-c
 	@mv -f *.o $(BUILD_TEST_DIR)/
 	gcc -std=gnu18 -I$(SRC_DIR)/common -I$(INCLUDE_DIR) \

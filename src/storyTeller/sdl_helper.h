@@ -44,6 +44,29 @@ void video_screenAddRoundedCard(const char *dir, const char *name, int x, int y,
 void video_screenWriteFont(const char *text, TTF_Font *font, SDL_Color color, int x, int y, int align);
 void video_screenWriteFontEllipsis(const char *text, TTF_Font *font, SDL_Color color, int x, int y, int align, int maxWidth);
 void video_drawPageDots(int currentPage, int totalPages, int centerX, int centerY);
+
+// Story carousel top visual filter pills (All / Recent / Favorites / In-Progress)
+typedef enum {
+    VIDEO_SHELF_ALL = 0,
+    VIDEO_SHELF_RECENT = 1,
+    VIDEO_SHELF_FAVORITES = 2,
+    VIDEO_SHELF_IN_PROGRESS = 3,
+    VIDEO_SHELF_COUNT = 4
+} VideoShelfId;
+void video_drawShelfPills(VideoShelfId activeShelf, const bool available[VIDEO_SHELF_COUNT]);
+
+// Modal / overlay drawing primitives (ARGB8888 opaque-alpha safe)
+SDL_Surface *video_getAppSurface(void);
+void video_clearAppSurface(Uint8 r, Uint8 g, Uint8 b);
+void video_drawRoundedRectAlpha(int x, int y, int w, int h, int radius,
+                                Uint8 r, Uint8 g, Uint8 b, Uint8 a);
+void video_drawRoundedBorderAlpha(int x, int y, int w, int h, int radius, int thickness,
+                                  Uint8 r, Uint8 g, Uint8 b, Uint8 a);
+void video_drawTextLeft(const char *text, TTF_Font *font, SDL_Color color, int x, int y);
+void video_drawTextRight(const char *text, TTF_Font *font, SDL_Color color, int rightX, int y);
+void video_drawTextCenter(const char *text, TTF_Font *font, SDL_Color color, int centerX, int y);
+void video_presentModal(void);
+
 void video_applyToVideo(void);
 void video_refreshHud(void);
 void video_displayImage(const char *dir, const char *name);

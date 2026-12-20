@@ -6,6 +6,7 @@
 #include "hal_paths.h"
 #include "mp3_reader.h"
 #include "nodes_index.h"
+#include "recent_store.h"
 #include "sdl_helper.h"
 #include "thumb_cache.h"
 #include "time_util.h"
@@ -57,6 +58,12 @@ typedef struct {
     bool autoNextPending;
     long int autoNextTriggerTime;
     long int lastCheckpointTime;
+    // Seamless next-episode auto-play context
+    char lastChoiceActionKey[STR_MAX];
+    int lastChoiceIndex;
+    int lastChoiceCount;
+    int autoPlayEpisodesRemaining;
+    bool stageHasAudio;
 } StorySession;
 
 static StorySession session;
@@ -75,6 +82,13 @@ static int storiesCount = 0;
 static int storyIndex = 0;
 static int *storiesCategoryStarts = NULL;
 static int storiesCategoryCount = 0;
+
+// Kid Discovery Shelves filtered view (never mutates storiesList)
+static VideoShelfId activeShelf = VIDEO_SHELF_ALL;
+static int *shelfIndices = NULL;
+static int shelfCount = 0;
+static int shelfPos = 0;
+static bool shelfAvailable[VIDEO_SHELF_COUNT] = {false, false, false, false};
 
 // Background pre-scan state
 static pthread_t preloadThread;
@@ -111,6 +125,7 @@ bool stories_isSurpriseShuffling(void) {
 static SDL_Surface *tilePageCache = NULL;
 static int tilePageCachePage = -1;
 static bool tilePageCacheNightMode = false;
+static VideoShelfId tilePageCacheShelf = VIDEO_SHELF_ALL;
 static int lastDisplayedTileIndex = -1;
 static int lastDisplayedTilePage = -1;
 
@@ -150,6 +165,123 @@ static int stories_cmpAlpha(const void *a, const void *b) {
 
 static void stories_invalidateTileCache(void) {
     tilePageCachePage = -1;
+}
+
+static void stories_updateShelfAvailability(void) {
+    shelfAvailable[VIDEO_SHELF_ALL] = (storiesCount > 0);
+    shelfAvailable[VIDEO_SHELF_RECENT] = false;
+    shelfAvailable[VIDEO_SHELF_FAVORITES] = false;
+    shelfAvailable[VIDEO_SHELF_IN_PROGRESS] = false;
+    if (storiesCount <= 0 || storiesList == NULL) return;
+
+    for (int i = 0; i < storiesCount; ++i) {
+        if (!shelfAvailable[VIDEO_SHELF_RECENT] && recent_store_contains(storiesList[i])) {
+            shelfAvailable[VIDEO_SHELF_RECENT] = true;
+        }
+        if (!shelfAvailable[VIDEO_SHELF_FAVORITES] && storiesFavoriteList != NULL && storiesFavoriteList[i]) {
+            shelfAvailable[VIDEO_SHELF_FAVORITES] = true;
+        }
+        if (!shelfAvailable[VIDEO_SHELF_IN_PROGRESS] && !storiesNightModeEnabled &&
+            storiesHasSaveList != NULL && storiesHasSaveList[i]) {
+            shelfAvailable[VIDEO_SHELF_IN_PROGRESS] = true;
+        }
+        if (shelfAvailable[VIDEO_SHELF_RECENT] &&
+            shelfAvailable[VIDEO_SHELF_FAVORITES] &&
+            (storiesNightModeEnabled || shelfAvailable[VIDEO_SHELF_IN_PROGRESS])) {
+            break;
+        }
+    }
+}
+
+static void stories_rebuildShelf(bool keepCurrentStory) {
+    stories_updateShelfAvailability();
+    if (storiesCount <= 0 || storiesList == NULL) {
+        activeShelf = VIDEO_SHELF_ALL;
+        shelfCount = 0;
+        shelfPos = 0;
+        storyIndex = 0;
+        stories_invalidateTileCache();
+        return;
+    }
+    if (shelfIndices == NULL) {
+        shelfIndices = (int *) malloc((size_t) storiesCount * sizeof(int));
+        if (shelfIndices == NULL) {
+            activeShelf = VIDEO_SHELF_ALL;
+            shelfCount = 0;
+            shelfPos = 0;
+            return;
+        }
+    }
+
+    if ((int) activeShelf < 0 || activeShelf >= VIDEO_SHELF_COUNT || !shelfAvailable[activeShelf]) {
+        activeShelf = VIDEO_SHELF_ALL;
+    }
+
+    int count = 0;
+    if (activeShelf == VIDEO_SHELF_ALL) {
+        for (int i = 0; i < storiesCount; ++i) {
+            shelfIndices[count++] = i;
+        }
+    } else if (activeShelf == VIDEO_SHELF_RECENT) {
+        for (int i = 0; i < storiesCount; ++i) {
+            if (recent_store_rank(storiesList[i]) >= 0) {
+                shelfIndices[count++] = i;
+            }
+        }
+        // Sort by recent_store_rank ascending (MRU first) via stable insertion sort.
+        for (int i = 1; i < count; ++i) {
+            int keyIdx = shelfIndices[i];
+            int keyRank = recent_store_rank(storiesList[keyIdx]);
+            int j = i - 1;
+            while (j >= 0 && recent_store_rank(storiesList[shelfIndices[j]]) > keyRank) {
+                shelfIndices[j + 1] = shelfIndices[j];
+                j--;
+            }
+            shelfIndices[j + 1] = keyIdx;
+        }
+    } else if (activeShelf == VIDEO_SHELF_FAVORITES) {
+        for (int i = 0; i < storiesCount; ++i) {
+            if (storiesFavoriteList != NULL && storiesFavoriteList[i]) {
+                shelfIndices[count++] = i;
+            }
+        }
+    } else if (activeShelf == VIDEO_SHELF_IN_PROGRESS) {
+        for (int i = 0; i < storiesCount; ++i) {
+            if (!storiesNightModeEnabled && storiesHasSaveList != NULL && storiesHasSaveList[i]) {
+                shelfIndices[count++] = i;
+            }
+        }
+    }
+
+    if (count == 0) {
+        activeShelf = VIDEO_SHELF_ALL;
+        for (int i = 0; i < storiesCount; ++i) {
+            shelfIndices[count++] = i;
+        }
+    }
+    shelfCount = count;
+
+    if (keepCurrentStory) {
+        int foundPos = -1;
+        for (int i = 0; i < shelfCount; ++i) {
+            if (shelfIndices[i] == storyIndex) {
+                foundPos = i;
+                break;
+            }
+        }
+        if (foundPos >= 0) {
+            shelfPos = foundPos;
+        } else {
+            if (shelfPos >= shelfCount) shelfPos = shelfCount - 1;
+            if (shelfPos < 0) shelfPos = 0;
+            storyIndex = shelfIndices[shelfPos];
+        }
+    } else {
+        shelfPos = 0;
+        storyIndex = shelfIndices[0];
+    }
+
+    stories_invalidateTileCache();
 }
 
 static void stories_cancelTitlePreview(void) {
@@ -977,6 +1109,7 @@ static void stories_readStage(void) {
 
     cJSON *audioJson = cJSON_GetObjectItem(stageNode, "audio");
     bool isAudioDefined = audioJson != NULL && cJSON_IsString(audioJson);
+    session.stageHasAudio = isAudioDefined;
 
     if (!isAudioDefined && session.autoplay) {
         audio_free_music();
@@ -1151,6 +1284,12 @@ static void stories_load(void) {
     session.storyJson = json_load(story_path);
     if (session.storyJson == NULL) return;
 
+    recent_store_record(storiesList[storyIndex]);
+    session.lastChoiceActionKey[0] = '\0';
+    session.lastChoiceIndex = -1;
+    session.lastChoiceCount = 0;
+    session.autoPlayEpisodesRemaining = parameters_getAutoPlayLimit();
+
     // Build O(log N) binary-search index once per story open!
     nodes_index_build(&session.nodeIndex, session.storyJson);
 
@@ -1199,6 +1338,7 @@ static void stories_title_single(void) {
     if (storiesFavoriteList != NULL && storiesFavoriteList[storyIndex]) {
         stories_drawStarBadge(603, 35);
     }
+    video_drawShelfPills(activeShelf, shelfAvailable);
     video_applyToVideo();
 }
 
@@ -1218,17 +1358,21 @@ static void stories_drawTileContent(const char *baseDir, int sIndex, int pos) {
 }
 
 static void stories_title_tiles(void) {
-    int page = storyIndex / 9;
-    int totalPages = (storiesCount + 8) / 9;
-    int baseIndex = page * 9;
+    int page = shelfPos / 9;
+    int totalPages = (shelfCount + 8) / 9;
+    int basePos = page * 9;
     char baseDir[512];
     path_storiesDir(baseDir, sizeof(baseDir));
 
-    // Rebuild un-highlighted 9-tile page snapshot ONLY when switching pages or badges changed!
-    if (tilePageCache == NULL || tilePageCachePage != page || tilePageCacheNightMode != storiesNightModeEnabled) {
+    // Rebuild un-highlighted 9-tile page snapshot ONLY when switching pages, shelves, or badges changed!
+    if (tilePageCache == NULL || tilePageCachePage != page ||
+        tilePageCacheNightMode != storiesNightModeEnabled || tilePageCacheShelf != activeShelf) {
         video_screenAddImage(video_systemResDir(), "storiesTiles.png", 0, 0, 640);
         for (int p = 0; p < 9; ++p) {
-            stories_drawTileContent(baseDir, baseIndex + p, p);
+            int viewPos = basePos + p;
+            if (viewPos < shelfCount) {
+                stories_drawTileContent(baseDir, shelfIndices[viewPos], p);
+            }
         }
         if (tilePageCache == NULL) {
             tilePageCache = video_createAppSnapshot();
@@ -1236,6 +1380,7 @@ static void stories_title_tiles(void) {
         video_captureAppSurface(tilePageCache);
         tilePageCachePage = page;
         tilePageCacheNightMode = storiesNightModeEnabled;
+        tilePageCacheShelf = activeShelf;
     }
 
     // Fast same-page update: restore cached page + dynamic footer + iOS windowed page dots!
@@ -1244,6 +1389,7 @@ static void stories_title_tiles(void) {
     if (storiesNightModeEnabled) {
         stories_nightMode_screenDisplayCount();
     }
+    video_drawShelfPills(activeShelf, shelfAvailable);
     char catLabel[STR_DIRNAME];
     stories_extractCategory(storiesList[storyIndex], catLabel, sizeof(catLabel));
     if (catLabel[0] != '\0') {
@@ -1252,23 +1398,23 @@ static void stories_title_tiles(void) {
     video_drawPageDots(page, totalPages, 320, 465);
 
     char writePage[32];
-    snprintf(writePage, sizeof(writePage), "%i / %i", storyIndex + 1, storiesCount);
+    snprintf(writePage, sizeof(writePage), "%i / %i", shelfPos + 1, shelfCount);
     video_screenWriteFont(writePage, fontRegular16, colorWhite60, 606, 456, SDL_ALIGN_RIGHT);
 
-    UiRect curRect = stories_tileRectForIndex(storyIndex);
+    UiRect curRect = stories_tileRectForIndex(shelfPos);
     video_anim_setFocusBackdropFromApp();
     video_anim_captureFocusCard(curRect.x, curRect.y, curRect.w, curRect.h);
     video_anim_setAmbientEq(false, 0, 0, 0);
     video_anim_setAmbientGlow(true);
 
-    if (lastDisplayedTilePage == page && lastDisplayedTileIndex >= 0 && lastDisplayedTileIndex != storyIndex) {
+    if (lastDisplayedTilePage == page && lastDisplayedTileIndex >= 0 && lastDisplayedTileIndex != shelfPos) {
         UiRect prevRect = stories_tileRectForIndex(lastDisplayedTileIndex);
         video_anim_focusGlide(prevRect.x, prevRect.y, curRect.x, curRect.y, curRect.w, curRect.h);
     } else {
         video_anim_focusLandLift(curRect.x, curRect.y, curRect.w, curRect.h);
     }
     video_anim_drawRestingFocusCard(curRect.x, curRect.y, curRect.w, curRect.h);
-    lastDisplayedTileIndex = storyIndex;
+    lastDisplayedTileIndex = shelfPos;
     lastDisplayedTilePage = page;
     video_applyToVideo();
 
@@ -1293,8 +1439,16 @@ static void stories_title_internal(bool immediateAudio) {
         video_displayImage(video_systemResDir(), "noStory.png");
         return;
     }
-    if (storyIndex < 0) storyIndex = storiesCount - 1;
-    else if (storyIndex >= storiesCount) storyIndex = 0;
+    if (shelfCount <= 0 || shelfIndices == NULL) {
+        stories_rebuildShelf(true);
+    }
+    if (shelfCount <= 0 || shelfIndices == NULL) {
+        video_displayImage(video_systemResDir(), "noStory.png");
+        return;
+    }
+    if (shelfPos < 0) shelfPos = shelfCount - 1;
+    else if (shelfPos >= shelfCount) shelfPos = 0;
+    storyIndex = shelfIndices[shelfPos];
 
     stories_autosleep_unlock();
     session.autoplay = false;
@@ -1342,10 +1496,10 @@ static void stories_transition(const char *transition) {
 
 static void stories_setMode(int dm) {
     if (dm == STORIES_DISPLAY_MODE_SINGLE && storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-        video_anim_prepareZoom(UI_TRANS_ZOOM_IN, stories_tileRectForIndex(storyIndex), 240);
+        video_anim_prepareZoom(UI_TRANS_ZOOM_IN, stories_tileRectForIndex(shelfPos), 240);
         lastDisplayedTilePage = -1;
     } else if (dm == STORIES_DISPLAY_MODE_TILES && storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) {
-        video_anim_prepareZoom(UI_TRANS_ZOOM_OUT, stories_tileRectForIndex(storyIndex), 240);
+        video_anim_prepareZoom(UI_TRANS_ZOOM_OUT, stories_tileRectForIndex(shelfPos), 240);
         lastDisplayedTilePage = -1;
     }
     storiesDiplayMode = dm;
@@ -1358,22 +1512,23 @@ static void stories_setMode(int dm) {
 
 static void stories_changeTitle(int direction) {
     stories_cancelSurpriseShuffle();
-    if (storiesCount <= 1) {
+    if (shelfCount <= 1 || shelfIndices == NULL) {
         video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
         hal_haptics_tap();
         return;
     }
-    int oldPage = storyIndex / 9;
-    int nextIdx = storyIndex + direction;
-    if (nextIdx < 0) nextIdx = storiesCount - 1;
-    else if (nextIdx >= storiesCount) nextIdx = 0;
-    int newPage = nextIdx / 9;
+    int oldPage = shelfPos / 9;
+    int nextPos = shelfPos + direction;
+    if (nextPos < 0) nextPos = shelfCount - 1;
+    else if (nextPos >= shelfCount) nextPos = 0;
+    int newPage = nextPos / 9;
 
     if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || newPage != oldPage) {
         video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
         lastDisplayedTilePage = -1;
     }
-    storyIndex = nextIdx;
+    shelfPos = nextPos;
+    storyIndex = shelfIndices[shelfPos];
     stories_title();
 }
 
@@ -1381,19 +1536,20 @@ static void stories_changeTitle(int direction) {
 
 void stories_jumpPage(int direction) {
     stories_cancelSurpriseShuffle();
-    if (storiesCount == 0 || session.autoplay || session.actionKey[0] != '\0') return;
+    if (shelfCount == 0 || shelfIndices == NULL || session.autoplay || session.actionKey[0] != '\0') return;
     if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-        int totalPages = (storiesCount + 8) / 9;
+        int totalPages = (shelfCount + 8) / 9;
         if (totalPages <= 1) {
             video_anim_triggerScreenBounce(direction > 0 ? -1 : 1);
             hal_haptics_tap();
             return;
         }
-        int curPage = storyIndex / 9;
+        int curPage = shelfPos / 9;
         int nextPage = (curPage + direction + totalPages) % totalPages;
         video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
         lastDisplayedTilePage = -1;
-        storyIndex = nextPage * 9;
+        shelfPos = nextPage * 9;
+        storyIndex = shelfIndices[shelfPos];
         stories_title();
     } else {
         stories_changeTitle(direction * 5);
@@ -1403,17 +1559,18 @@ void stories_jumpPage(int direction) {
 void stories_jumpCategory(int direction) {
     stories_cancelSurpriseShuffle();
     if (storiesCount == 0 || session.autoplay || session.actionKey[0] != '\0') return;
-    if (storiesCategoryCount <= 1) {
+    if (activeShelf != VIDEO_SHELF_ALL || storiesCategoryCount <= 1) {
         stories_jumpPage(direction);
         return;
     }
     int curCat = stories_getCurrentCategoryIndex();
     int nextCat = (curCat + direction + storiesCategoryCount) % storiesCategoryCount;
     int nextIdx = storiesCategoryStarts[nextCat];
-    if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || (nextIdx / 9) != (storyIndex / 9)) {
+    if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || (nextIdx / 9) != (shelfPos / 9)) {
         video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
         lastDisplayedTilePage = -1;
     }
+    shelfPos = nextIdx;
     storyIndex = nextIdx;
     stories_title();
 
@@ -1431,7 +1588,7 @@ bool stories_canClearCurrentSave(void) {
 bool stories_getClearSaveRingPos(int *outX, int *outY) {
     if (!stories_canClearCurrentSave() || outX == NULL || outY == NULL) return false;
     if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-        UiRect r = stories_tileRectForIndex(storyIndex);
+        UiRect r = stories_tileRectForIndex(shelfPos);
         *outX = r.x + 29;
         *outY = r.y + 29;
     } else {
@@ -1451,7 +1608,11 @@ void stories_clearCurrentSave(void) {
     snprintf(jsonPath, sizeof(jsonPath), "%s%s", dir, storiesList[storyIndex]);
     remove(jsonPath);
     storiesHasSaveList[storyIndex] = false;
-    stories_invalidateTileCache();
+    VideoShelfId prevShelf = activeShelf;
+    stories_rebuildShelf(true);
+    if (prevShelf == VIDEO_SHELF_IN_PROGRESS || activeShelf != prevShelf) {
+        lastDisplayedTilePage = -1;
+    }
     hal_haptics_confirm();
     stories_title();
     video_anim_triggerStarPop(rx, ry, true);
@@ -1460,18 +1621,52 @@ void stories_clearCurrentSave(void) {
 void stories_toggleFavorite(void) {
     stories_cancelSurpriseShuffle();
     if (storiesCount == 0 || storiesFavoriteList == NULL || session.autoplay || session.actionKey[0] != '\0' || storiesNightModePlaying) return;
+    int popX = 614, popY = 46;
+    if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
+        UiRect r = stories_tileRectForIndex(shelfPos);
+        popX = r.x + 171 - 15;
+        popY = r.y + 15;
+    }
     storiesFavoriteList[storyIndex] = !storiesFavoriteList[storyIndex];
     bool added = storiesFavoriteList[storyIndex];
     stories_saveFavorites();
-    stories_invalidateTileCache();
+    VideoShelfId prevShelf = activeShelf;
+    stories_rebuildShelf(true);
+    if (prevShelf == VIDEO_SHELF_FAVORITES || activeShelf != prevShelf) {
+        lastDisplayedTilePage = -1;
+    }
     hal_haptics_tap();
     stories_title();
-    if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-        UiRect r = stories_tileRectForIndex(storyIndex);
-        video_anim_triggerStarPop(r.x + 171 - 15, r.y + 15, added);
-    } else {
-        video_anim_triggerStarPop(614, 46, added);
+    video_anim_triggerStarPop(popX, popY, added);
+}
+
+static void stories_jumpToShelfStory(int targetStoryIdx) {
+    int oldPage = shelfPos / 9;
+    int targetPos = -1;
+    if (shelfIndices != NULL) {
+        for (int i = 0; i < shelfCount; ++i) {
+            if (shelfIndices[i] == targetStoryIdx) {
+                targetPos = i;
+                break;
+            }
+        }
     }
+    if (targetPos < 0) {
+        activeShelf = VIDEO_SHELF_ALL;
+        storyIndex = targetStoryIdx;
+        stories_rebuildShelf(true);
+        video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 240);
+        lastDisplayedTilePage = -1;
+    } else {
+        if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || (targetPos / 9) != oldPage) {
+            video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 240);
+            lastDisplayedTilePage = -1;
+        }
+        shelfPos = targetPos;
+        storyIndex = targetStoryIdx;
+    }
+    hal_haptics_tap();
+    stories_title();
 }
 
 void stories_jumpNextFavorite(void) {
@@ -1479,13 +1674,7 @@ void stories_jumpNextFavorite(void) {
     for (int step = 1; step <= storiesCount; ++step) {
         int idx = (storyIndex + step) % storiesCount;
         if (storiesFavoriteList[idx]) {
-            if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || (idx / 9) != (storyIndex / 9)) {
-                video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 240);
-                lastDisplayedTilePage = -1;
-            }
-            storyIndex = idx;
-            hal_haptics_tap();
-            stories_title();
+            stories_jumpToShelfStory(idx);
             return;
         }
     }
@@ -1498,13 +1687,7 @@ void stories_jumpNextInProgress(void) {
     for (int step = 1; step <= storiesCount; ++step) {
         int idx = (storyIndex + step) % storiesCount;
         if (storiesHasSaveList[idx]) {
-            if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE || (idx / 9) != (storyIndex / 9)) {
-                video_anim_prepareTransition(UI_TRANS_SLIDE_LEFT, 240);
-                lastDisplayedTilePage = -1;
-            }
-            storyIndex = idx;
-            hal_haptics_tap();
-            stories_title();
+            stories_jumpToShelfStory(idx);
             return;
         }
     }
@@ -1512,13 +1695,48 @@ void stories_jumpNextInProgress(void) {
     hal_haptics_tap();
 }
 
+static void stories_cycleShelf(int direction) {
+    stories_cancelSurpriseShuffle();
+    if (storiesCount == 0 || session.autoplay || session.actionKey[0] != '\0' || storiesNightModePlaying) return;
+    stories_updateShelfAvailability();
+
+    int cur = (int) activeShelf;
+    int target = cur;
+    for (int step = 1; step < VIDEO_SHELF_COUNT; ++step) {
+        int cand = (cur + direction * step + VIDEO_SHELF_COUNT * 2) % VIDEO_SHELF_COUNT;
+        if (shelfAvailable[cand]) {
+            target = cand;
+            break;
+        }
+    }
+    if (target == cur) {
+        return; // Only ALL is available — clean no-op
+    }
+
+    activeShelf = (VideoShelfId) target;
+    stories_rebuildShelf(false);
+    lastDisplayedTilePage = -1;
+    video_anim_prepareTransition(direction > 0 ? UI_TRANS_SLIDE_LEFT : UI_TRANS_SLIDE_RIGHT, 240);
+    hal_haptics_tap();
+    stories_title();
+}
+
+void stories_prevShelf(void) {
+    stories_cycleShelf(-1);
+}
+
+void stories_nextShelf(void) {
+    stories_cycleShelf(1);
+}
+
 void stories_pickRandom(void) {
-    if (storiesCount <= 1 || session.autoplay || session.actionKey[0] != '\0' || storiesNightModePlaying) return;
-    int nextIdx = rand() % storiesCount;
-    if (nextIdx == storyIndex) nextIdx = (nextIdx + 1) % storiesCount;
+    if (shelfCount <= 1 || shelfIndices == NULL || session.autoplay || session.actionKey[0] != '\0' || storiesNightModePlaying) return;
+    int nextPos = rand() % shelfCount;
+    if (nextPos == shelfPos) nextPos = (nextPos + 1) % shelfCount;
 
     if (!video_anim_isEnabled()) {
-        storyIndex = nextIdx;
+        shelfPos = nextPos;
+        storyIndex = shelfIndices[shelfPos];
         hal_haptics_tap();
         stories_title();
         return;
@@ -1527,7 +1745,7 @@ void stories_pickRandom(void) {
     // Playful 480ms decelerating 4-cover storybook shuffle!
     surpriseShuffleActive = true;
     surpriseShuffleStep = 0;
-    surpriseShuffleFinalIndex = nextIdx;
+    surpriseShuffleFinalIndex = nextPos;
     surpriseShuffleNextMs = time_monotonicMs();
     audio_free_music();
     stories_cancelTitlePreview();
@@ -1672,7 +1890,7 @@ static void stories_ok_internal(void) {
     }
     if (session.actionKey[0] == '\0') {
         if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-            video_anim_prepareZoom(UI_TRANS_ZOOM_IN, stories_tileRectForIndex(storyIndex), 250);
+            video_anim_prepareZoom(UI_TRANS_ZOOM_IN, stories_tileRectForIndex(shelfPos), 250);
         } else {
             video_anim_prepareTransition(UI_TRANS_PUSH, 240);
         }
@@ -1687,7 +1905,98 @@ static void stories_ok_internal(void) {
 }
 
 void stories_ok(void) {
+    if (storiesCount > 0 && !storiesNightModeEnabled) {
+        if (session.actionKey[0] == '\0') {
+            session.lastChoiceActionKey[0] = '\0';
+            session.lastChoiceIndex = -1;
+            session.lastChoiceCount = 0;
+            session.autoPlayEpisodesRemaining = parameters_getAutoPlayLimit();
+        } else if (session.okAction && !session.autoplay && session.actionOptionsCount > 1) {
+            snprintf(session.lastChoiceActionKey, sizeof(session.lastChoiceActionKey), "%s", session.actionKey);
+            session.lastChoiceIndex = session.actionOptionIndex;
+            session.lastChoiceCount = session.actionOptionsCount;
+            session.autoPlayEpisodesRemaining = parameters_getAutoPlayLimit();
+        }
+    }
     stories_ok_internal();
+}
+
+static bool stories_tryAutoPlayNextEpisode(void) {
+    if (storiesNightModeEnabled || session.hasInventory || !session.autoplay || !session.stageHasAudio) {
+        return false;
+    }
+    if (parameters_getAutoPlayLimit() == 0 || session.autoPlayEpisodesRemaining == 0) {
+        return false;
+    }
+    if (session.lastChoiceActionKey[0] == '\0' || session.lastChoiceIndex < 0 ||
+        session.lastChoiceIndex + 1 >= session.lastChoiceCount) {
+        return false;
+    }
+
+    cJSON *stageNode = stories_getStage();
+    cJSON *okTrans = (stageNode != NULL) ? cJSON_GetObjectItem(stageNode, "ok") : NULL;
+    bool endsWithNoTransition = (okTrans == NULL || cJSON_IsNull(okTrans));
+    bool returnsToParentMenu = false;
+    if (!endsWithNoTransition) {
+        char nextActionKey[STR_MAX] = "";
+        if (json_getString(okTrans, "action", nextActionKey) &&
+            strcmp(nextActionKey, session.lastChoiceActionKey) == 0) {
+            returnsToParentMenu = true;
+        }
+    }
+    if (!endsWithNoTransition && !returnsToParentMenu) {
+        return false;
+    }
+
+    cJSON *choiceAction = nodes_index_findAction(&session.nodeIndex, session.lastChoiceActionKey);
+    if (choiceAction == NULL || !cJSON_IsArray(choiceAction)) {
+        return false;
+    }
+    int nextChoiceIdx = session.lastChoiceIndex + 1;
+    if (nextChoiceIdx >= cJSON_GetArraySize(choiceAction)) {
+        return false;
+    }
+
+    cJSON *nextOpt = cJSON_GetArrayItem(choiceAction, nextChoiceIdx);
+    char nextMenuStageKey[STR_MAX] = "";
+    if (nextOpt == NULL || !json_getString(nextOpt, "stage", nextMenuStageKey)) {
+        return false;
+    }
+    cJSON *nextMenuStage = nodes_index_findStage(&session.nodeIndex, nextMenuStageKey);
+    if (nextMenuStage == NULL) {
+        return false;
+    }
+
+    cJSON *epStartTrans = cJSON_GetObjectItem(nextMenuStage, "ok");
+    cJSON *nextControl = cJSON_GetObjectItem(nextMenuStage, "control");
+    bool directAutoplayStage = (nextControl != NULL && cJSON_IsTrue(cJSON_GetObjectItem(nextControl, "autoplay")));
+
+    if ((epStartTrans == NULL || cJSON_IsNull(epStartTrans)) && !directAutoplayStage) {
+        return false;
+    }
+
+    if (session.autoPlayEpisodesRemaining > 0) {
+        session.autoPlayEpisodesRemaining--;
+    }
+    session.lastChoiceIndex = nextChoiceIdx;
+    callback_stories_audio_hook = NULL;
+    bool displayWasOn = hal_display_isEnabled();
+
+    if (epStartTrans != NULL && !cJSON_IsNull(epStartTrans)) {
+        stories_loadAction_keyIndex(epStartTrans);
+        stories_loadAction();
+    } else {
+        session.time = 0.0;
+        snprintf(session.actionKey, sizeof(session.actionKey), "%s", session.lastChoiceActionKey);
+        session.actionOptionIndex = nextChoiceIdx;
+        session.actionOptionsCount = session.lastChoiceCount;
+        stories_readAction(0);
+    }
+
+    if (displayWasOn && !session.screenEnabled && session.showTimeline) {
+        stories_showTimeline();
+    }
+    return true;
 }
 
 static void stories_autoplay(void) {
@@ -1697,8 +2006,14 @@ static void stories_autoplay(void) {
         return;
     }
 
+    if (stories_tryAutoPlayNextEpisode()) {
+        return;
+    }
+
     bool shouldAutoNext = false;
     if (parameters_getStoryAutoNextEpisode() &&
+        parameters_getAutoPlayLimit() != 0 &&
+        session.autoPlayEpisodesRemaining != 0 &&
         !storiesNightModeEnabled &&
         !session.hasInventory &&
         !session.screenEnabled &&
@@ -1721,6 +2036,9 @@ static void stories_autoplay(void) {
         cJSON *menuStage = stories_getStage();
         cJSON *menuOk = menuStage != NULL ? cJSON_GetObjectItem(menuStage, "ok") : NULL;
         if (menuOk != NULL && !cJSON_IsNull(menuOk)) {
+            if (session.autoPlayEpisodesRemaining > 0) {
+                session.autoPlayEpisodesRemaining--;
+            }
             session.autoNextPending = true;
             session.autoNextTriggerTime = get_time() + 2;
         }
@@ -1806,6 +2124,11 @@ static void stories_reset(void) {
     session.lastPlayingTime = 0;
     session.playingTime = 0;
     session.hasInventory = false;
+    session.lastChoiceActionKey[0] = '\0';
+    session.lastChoiceIndex = -1;
+    session.lastChoiceCount = 0;
+    session.autoPlayEpisodesRemaining = 0;
+    session.stageHasAudio = false;
     free(session.inventoryCount);
     session.inventoryCount = NULL;
     session.inventoryCountLength = -1;
@@ -1814,6 +2137,7 @@ static void stories_reset(void) {
         cJSON_Delete(session.storyJson);
         session.storyJson = NULL;
     }
+    stories_rebuildShelf(true);
     lastDisplayedTilePage = -1;
     if (wasInStory) {
         if (!hal_display_isEnabled()) {
@@ -1821,7 +2145,7 @@ static void stories_reset(void) {
             hal_display_setScreen(true);
             video_anim_prepareTransition(UI_TRANS_CROSSFADE, 200);
         } else if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-            video_anim_prepareZoom(UI_TRANS_ZOOM_OUT, stories_tileRectForIndex(storyIndex), 250);
+            video_anim_prepareZoom(UI_TRANS_ZOOM_OUT, stories_tileRectForIndex(shelfPos), 250);
         } else {
             video_anim_prepareTransition(UI_TRANS_POP, 240);
         }
@@ -1842,17 +2166,18 @@ void stories_update(void) {
     if (stories_sleepTimer_check()) return;
 
     // Non-blocking decelerating 4-cover "Surprise Me!" storybook shuffle
-    if (surpriseShuffleActive && storiesCount > 1) {
+    if (surpriseShuffleActive && shelfCount > 1 && shelfIndices != NULL) {
         unsigned long nowMs = time_monotonicMs();
         if (nowMs >= surpriseShuffleNextMs) {
             if (surpriseShuffleStep < 3) {
-                int flashIdx = rand() % storiesCount;
-                if (flashIdx == storyIndex) flashIdx = (flashIdx + 1) % storiesCount;
-                if ((flashIdx / 9) != (storyIndex / 9) || storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) {
+                int flashPos = rand() % shelfCount;
+                if (flashPos == shelfPos) flashPos = (flashPos + 1) % shelfCount;
+                if ((flashPos / 9) != (shelfPos / 9) || storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) {
                     video_anim_prepareTransition(UI_TRANS_CROSSFADE, 90);
                     lastDisplayedTilePage = -1;
                 }
-                storyIndex = flashIdx;
+                shelfPos = flashPos;
+                storyIndex = shelfIndices[shelfPos];
                 hal_haptics_tap();
                 if (storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) stories_title_single();
                 else stories_title_tiles();
@@ -1860,15 +2185,18 @@ void stories_update(void) {
                 surpriseShuffleStep++;
             } else {
                 surpriseShuffleActive = false;
-                if ((surpriseShuffleFinalIndex / 9) != (storyIndex / 9) || storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) {
+                int finalPos = surpriseShuffleFinalIndex;
+                if (finalPos < 0 || finalPos >= shelfCount) finalPos = 0;
+                if ((finalPos / 9) != (shelfPos / 9) || storiesDiplayMode == STORIES_DISPLAY_MODE_SINGLE) {
                     video_anim_prepareTransition(UI_TRANS_CROSSFADE, 180);
                     lastDisplayedTilePage = -1;
                 }
-                storyIndex = surpriseShuffleFinalIndex;
+                shelfPos = finalPos;
+                storyIndex = shelfIndices[shelfPos];
                 hal_haptics_confirm();
                 stories_title();
                 if (storiesDiplayMode == STORIES_DISPLAY_MODE_TILES) {
-                    UiRect r = stories_tileRectForIndex(storyIndex);
+                    UiRect r = stories_tileRectForIndex(shelfPos);
                     video_anim_triggerStarPop(r.x + r.w / 2, r.y + r.h / 2, true);
                 } else {
                     video_anim_triggerStarPop(320, 240, true);
@@ -1898,7 +2226,8 @@ void stories_update(void) {
 
     // Idle-tick Page N+1 thumbnail pre-warming: warm 1 missing cover per idle tick
     // on the main thread (zero SDL2 threading races, never runs during 60fps animations!).
-    if (storiesCount > 9 &&
+    if (shelfCount > 9 &&
+        shelfIndices != NULL &&
         session.actionKey[0] == '\0' &&
         storiesDiplayMode == STORIES_DISPLAY_MODE_TILES &&
         !storiesNightModePlaying &&
@@ -1908,9 +2237,10 @@ void stories_update(void) {
         !video_anim_isActive() &&
         hal_display_isEnabled() &&
         time_monotonicMs() >= prewarmReadyAfterMs) {
-        int sIdx = prewarmPageIndex * 9 + prewarmNextSlot;
+        int viewPos = prewarmPageIndex * 9 + prewarmNextSlot;
         prewarmNextSlot++;
-        if (sIdx < storiesCount && storiesList != NULL) {
+        if (viewPos < shelfCount && storiesList != NULL) {
+            int sIdx = shelfIndices[viewPos];
             char baseDir[512], imgPath[640];
             path_storiesDir(baseDir, sizeof(baseDir));
             snprintf(imgPath, sizeof(imgPath), "%s%s/title.png", baseDir, storiesList[sIdx]);
@@ -1978,6 +2308,7 @@ static void stories_indexLibrarySync(void) {
     storiesList = (char **) malloc((size_t) storiesCount * sizeof(char *));
     storiesHasSaveList = (bool *) malloc((size_t) storiesCount * sizeof(bool));
     storiesFavoriteList = (bool *) malloc((size_t) storiesCount * sizeof(bool));
+    shelfIndices = (int *) malloc((size_t) storiesCount * sizeof(int));
 
     rewinddir(d);
     int i = 0;
@@ -2000,6 +2331,7 @@ static void stories_indexLibrarySync(void) {
         storiesFavoriteList[j] = false;
     }
     stories_loadFavorites();
+    recent_store_load();
 
     d = opendir(savesDir);
     if (d != NULL) {
@@ -2043,6 +2375,7 @@ void stories_preloadStart(void) {
     session.okAction = true;
     session.inventoryCountLength = -1;
     session.volumeBaseline = -1;
+    session.lastChoiceIndex = -1;
     nodes_index_init(&session.nodeIndex);
     snprintf(preloadCacheDir, sizeof(preloadCacheDir), "%s", video_getThumbCacheDir());
 
@@ -2074,6 +2407,7 @@ void stories_init(void) {
     stories_preloadWait();
 
     if (callback_stories_autoplay != NULL) {
+        stories_rebuildShelf(true);
         stories_title_internal(true);
         return;
     }
@@ -2084,15 +2418,18 @@ void stories_init(void) {
     storiesDiplayMode = parameters_getStoryDisplayNine() ? STORIES_DISPLAY_MODE_TILES : STORIES_DISPLAY_MODE_SINGLE;
 
     if (storiesCount == 0) {
+        stories_rebuildShelf(false);
         stories_title_internal(true);
         return;
     }
 
     stories_loadLastSelected();
+    stories_rebuildShelf(true);
 
     char savePath[512];
     path_appSaveFile(savePath, sizeof(savePath));
     if (stories_loadSession(savePath)) {
+        stories_rebuildShelf(true);
         if (storiesNightModeEnabled) {
             stories_nightMode_resume();
             return;

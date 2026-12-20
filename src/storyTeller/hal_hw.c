@@ -160,7 +160,7 @@ void hal_haptics_init(void) {
 }
 
 static void hal_haptics_pulse(int durationMs) {
-    if (!hal_hapticsAvailable || !parameters_getHapticFeedback() || durationMs <= 0) {
+    if (!hal_hapticsAvailable || durationMs <= 0) {
         return;
     }
     rumble(true);
@@ -168,8 +168,17 @@ static void hal_haptics_pulse(int durationMs) {
     rumble(false);
 }
 
-void hal_haptics_tap(void) { hal_haptics_pulse(25); }
-void hal_haptics_confirm(void) { hal_haptics_pulse(50); }
+void hal_haptics_tap(void) {
+    if (parameters_getHapticMode() == HAPTIC_FULL) {
+        hal_haptics_pulse(25);
+    }
+}
+
+void hal_haptics_confirm(void) {
+    if (parameters_getHapticMode() >= HAPTIC_CONFIRM_ONLY) {
+        hal_haptics_pulse(50);
+    }
+}
 
 void hal_headphone_init(void) {
     if (DEVICE_ID != MIYOO285) {
@@ -385,7 +394,8 @@ static HalButton sim_mapKey(SDL_Keycode key) {
         case SDLK_ESCAPE:
         case SDLK_y: return HAL_BTN_Y;
         case SDLK_q: return HAL_BTN_L1;
-        case SDLK_w: return HAL_BTN_R1;
+        case SDLK_w:
+        case SDLK_e: return HAL_BTN_R1;
         case SDLK_LEFTBRACKET: return HAL_BTN_L2;
         case SDLK_RIGHTBRACKET: return HAL_BTN_R2;
         case SDLK_SPACE: return HAL_BTN_START;

@@ -33,6 +33,8 @@ void stories_sleepTimer_arm(void);
 void stories_toggleFavorite(void);
 void stories_jumpNextFavorite(void);
 void stories_jumpNextInProgress(void);
+void stories_prevShelf(void);
+void stories_nextShelf(void);
 void stories_pickRandom(void);
 bool stories_isSurpriseShuffling(void);
 

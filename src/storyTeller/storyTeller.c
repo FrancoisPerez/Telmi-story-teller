@@ -8,6 +8,7 @@
 #include "app_state.h"
 #include "hal_hw.h"
 #include "mp3_reader.h"
+#include "parent_menu.h"
 #include "power_telemetry.h"
 #include "sdl_helper.h"
 #include "stories_reader.h"
@@ -51,6 +52,11 @@ int main(int argc, char *argv[]) {
 
     bool isMenuPressed = false;
     bool menuPreventDefault = false;
+    bool l1Held = false;
+    bool r1Held = false;
+    unsigned long parentComboStartMs = 0;
+    bool parentComboTriggered = false;
+    HalButton parentDismissSwallowBtn = HAL_BTN_NONE;
     bool startPowerPressed = false;
     long startPowerPressedTime = 0;
     bool startHoldPressed = false;
@@ -71,6 +77,17 @@ int main(int argc, char *argv[]) {
         if (autosleep_isSleepingTime() ||
             (startPowerPressed && (get_time() - startPowerPressedTime) > 1)) {
             goto exit_loop;
+        }
+
+        if (parentComboStartMs != 0 && !parent_menu_isOpen() &&
+            (time_monotonicMs() - parentComboStartMs) >= 2000UL) {
+            parentComboStartMs = 0;
+            parentComboTriggered = true;
+            volHoldDir = 0;
+            autosleep_keepAwake();
+            hal_display_setScreen(true);
+            hal_haptics_confirm();
+            parent_menu_open();
         }
 
         if (startHoldPressed && !startHoldTriggered && (time_monotonicMs() - startHoldPressedMs) >= 1000UL) {
@@ -136,11 +153,16 @@ int main(int argc, char *argv[]) {
                 app_onUserActivity();
             }
         }
-        forceRefreshScreen = app_volume_checkDisplay() || forceRefreshScreen;
-        forceRefreshScreen = app_brightness_checkDisplay() || forceRefreshScreen;
-        app_volume_enforceCap();
-        app_update();
-        video_anim_tick();
+        if (parent_menu_isOpen()) {
+            parent_menu_tick();
+            app_update();
+        } else {
+            forceRefreshScreen = app_volume_checkDisplay() || forceRefreshScreen;
+            forceRefreshScreen = app_brightness_checkDisplay() || forceRefreshScreen;
+            app_volume_enforceCap();
+            app_update();
+            video_anim_tick();
+        }
         audio_syncPowerState();
 
         if (hal_headphone_checkDisconnect()) {
@@ -177,7 +199,9 @@ int main(int argc, char *argv[]) {
         }
 
         int pollTimeoutMs;
-        if (video_anim_isActive() || app_isSurpriseShuffling() || holdRingShown) {
+        if (parent_menu_isOpen()) {
+            pollTimeoutMs = displayEnabled ? 100 : 500;
+        } else if (video_anim_isActive() || app_isSurpriseShuffling() || holdRingShown) {
             pollTimeoutMs = 0;
         } else if (video_anim_isAmbientActive()) {
             pollTimeoutMs = video_anim_ambientWaitMs();
@@ -190,6 +214,9 @@ int main(int argc, char *argv[]) {
             pollTimeoutMs = 100;
         } else {
             pollTimeoutMs = 500;
+        }
+        if (parentComboStartMs != 0 && pollTimeoutMs > 50) {
+            pollTimeoutMs = 50;
         }
         if (volHoldDir != 0) {
             unsigned long nowMs = time_monotonicMs();
@@ -205,8 +232,53 @@ int main(int argc, char *argv[]) {
             if (ev.action == HAL_KEY_QUIT) {
                 goto exit_loop;
             }
-            switch (ev.action) {
+            if (ev.action == HAL_KEY_PRESSED) {
+                if (ev.button == HAL_BTN_L1) {
+                    l1Held = true;
+                } else if (ev.button == HAL_BTN_R1) {
+                    r1Held = true;
+                }
+            } else if (ev.action == HAL_KEY_RELEASED) {
+                if (ev.button == HAL_BTN_L1) {
+                    l1Held = false;
+                    parentComboStartMs = 0;
+                } else if (ev.button == HAL_BTN_R1) {
+                    r1Held = false;
+                    parentComboStartMs = 0;
+                } else if (ev.button == HAL_BTN_MENU) {
+                    parentComboStartMs = 0;
+                }
+            }
+
+            if (parent_menu_isOpen()) {
+                if (ev.action == HAL_KEY_RELEASED && ev.button == HAL_BTN_MENU) {
+                    isMenuPressed = false;
+                    menuPreventDefault = false;
+                }
+                if (!l1Held && !r1Held && !isMenuPressed) {
+                    parentComboTriggered = false;
+                }
+                autosleep_keepAwake();
+                if (parent_menu_handleKey(&ev)) {
+                    forceRefreshScreen = true;
+                    if (ev.action == HAL_KEY_PRESSED) {
+                        parentDismissSwallowBtn = ev.button;
+                    }
+                }
+            } else if (ev.action == HAL_KEY_RELEASED &&
+                       parentDismissSwallowBtn != HAL_BTN_NONE &&
+                       ev.button == parentDismissSwallowBtn) {
+                parentDismissSwallowBtn = HAL_BTN_NONE;
+                if (ev.button == HAL_BTN_MENU) {
+                    isMenuPressed = false;
+                    menuPreventDefault = false;
+                }
+                if (!l1Held && !r1Held && !isMenuPressed) {
+                    parentComboTriggered = false;
+                }
+            } else switch (ev.action) {
                 case HAL_KEY_PRESSED:
+                    parentDismissSwallowBtn = HAL_BTN_NONE;
                     switch (ev.button) {
                         case HAL_BTN_MENU:
                             isMenuPressed = true;
@@ -272,6 +344,13 @@ int main(int argc, char *argv[]) {
                         default:
                             break;
                     }
+                    if (l1Held && r1Held && isMenuPressed && !parent_menu_isOpen()) {
+                        if (parentComboStartMs == 0) {
+                            parentComboStartMs = time_monotonicMs();
+                            applock_stopTimer();
+                            menuPreventDefault = true;
+                        }
+                    }
                     break;
 
                 case HAL_KEY_RELEASED:
@@ -289,6 +368,9 @@ int main(int argc, char *argv[]) {
                         } else if (ev.button != HAL_BTN_VOLUME_UP && ev.button != HAL_BTN_VOLUME_DOWN && hal_display_isEnabled()) {
                             video_anim_triggerLockWiggle();
                             hal_haptics_tap();
+                        }
+                        if (!l1Held && !r1Held && !isMenuPressed) {
+                            parentComboTriggered = false;
                         }
                         break;
                     }
@@ -374,10 +456,10 @@ int main(int argc, char *argv[]) {
                     } else {
                         switch (ev.button) {
                             case HAL_BTN_L1:
-                                if (time_wait()) app_prevCategory();
+                                if (!r1Held && !parentComboTriggered && time_wait()) app_prevShelf();
                                 break;
                             case HAL_BTN_R1:
-                                if (time_wait()) app_nextCategory();
+                                if (!l1Held && !parentComboTriggered && time_wait()) app_nextShelf();
                                 break;
                             case HAL_BTN_L2:
                                 if (time_wait()) app_prevPage();
@@ -389,6 +471,9 @@ int main(int argc, char *argv[]) {
                                 break;
                         }
                     }
+                    if (!l1Held && !r1Held && !isMenuPressed) {
+                        parentComboTriggered = false;
+                    }
                     break;
 
                 default:
@@ -396,7 +481,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (forceRefreshScreen) {
+        if (forceRefreshScreen && !parent_menu_isOpen()) {
             app_forceRefreshScreen();
         }
     }

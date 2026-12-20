@@ -377,8 +377,8 @@ static void video_fillHLineAlpha(SDL_Surface *dst, int x0, int x1, int y, Uint8 
     }
 }
 
-static void video_drawRoundedRectAlpha(SDL_Surface *dst, int x, int y, int w, int h, int radius,
-                                       Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+static void video_drawRoundedRectAlphaTo(SDL_Surface *dst, int x, int y, int w, int h, int radius,
+                                         Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
     if (dst == NULL || w <= 0 || h <= 0 || a == 0) return;
     if (radius < 0) radius = 0;
     if (radius > w / 2) radius = w / 2;
@@ -580,7 +580,7 @@ void video_drawPillBar(int x, int y, int width, int height, Uint8 r, Uint8 g, Ui
     if (width <= 0 || height <= 0) return;
     int rad = height / 2;
     if (rad > width / 2) rad = width / 2;
-    video_drawRoundedRectAlpha(appSurface, x, y, width, height, rad, r, g, b, 255);
+    video_drawRoundedRectAlphaTo(appSurface, x, y, width, height, rad, r, g, b, 255);
 }
 
 static void video_getAuraRgb(Uint8 *r, Uint8 *g, Uint8 *b) {
@@ -624,9 +624,9 @@ static void video_addImageTo(SDL_Surface *dst, const char *dir, const char *name
 void video_screenAddRoundedCard(const char *dir, const char *name, int x, int y, int width, int height, int radius) {
     if (appSurface == NULL || width <= 0 || height <= 0) return;
     // Soft drop shadow baked into the page cache (0ms cost during gliding!)
-    video_drawRoundedRectAlpha(appSurface, x - 2, y + 4, width + 4, height + 2, radius + 2, 10, 4, 22, 95);
+    video_drawRoundedRectAlphaTo(appSurface, x - 2, y + 4, width + 4, height + 2, radius + 2, 10, 4, 22, 95);
     // Dark rounded card backing
-    video_drawRoundedRectAlpha(appSurface, x, y, width, height, radius, 14, 8, 24, 255);
+    video_drawRoundedRectAlphaTo(appSurface, x, y, width, height, radius, 14, 8, 24, 255);
 
     char imagePath[640];
     snprintf(imagePath, sizeof(imagePath), "%s%s", dir, name);
@@ -709,8 +709,8 @@ void video_drawPageDots(int currentPage, int totalPages, int centerX, int center
     int spacing = 14;
     int totalW = (dots.count - 1) * spacing;
     // Soft matching purple capsule covering the original small chevron so dots look crisp & clean
-    video_drawRoundedRectAlpha(appSurface, centerX - totalW / 2 - 14, centerY - 9,
-                               totalW + 28, 18, 9, 37, 16, 58, 245);
+    video_drawRoundedRectAlphaTo(appSurface, centerX - totalW / 2 - 14, centerY - 9,
+                                 totalW + 28, 18, 9, 37, 16, 58, 245);
 
     int startX = centerX - totalW / 2;
     for (int i = 0; i < dots.count; ++i) {
@@ -724,6 +724,198 @@ void video_drawPageDots(int currentPage, int totalPages, int centerX, int center
             video_drawCircleAlpha(appSurface, dx, centerY, 3.0f, 195, 188, 215, 195);
         }
     }
+}
+
+// --- Story carousel top visual filter pills (All / Recent / Favorites / In-Progress) ---
+
+static void video_drawChevron(SDL_Surface *dst, int cx, int cy, int dir,
+                              Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (dst == NULL || a == 0) return;
+    for (int i = 0; i <= 4; ++i) {
+        int px = cx + dir * (2 - i);
+        int px2 = px - dir;
+        if (i == 0) {
+            video_blendPixel(dst, px, cy, r, g, b, a);
+            video_blendPixel(dst, px2, cy, r, g, b, (Uint8) ((a * 3) / 4));
+        } else {
+            video_blendPixel(dst, px, cy - i, r, g, b, a);
+            video_blendPixel(dst, px2, cy - i, r, g, b, (Uint8) ((a * 3) / 4));
+            video_blendPixel(dst, px, cy + i, r, g, b, a);
+            video_blendPixel(dst, px2, cy + i, r, g, b, (Uint8) ((a * 3) / 4));
+        }
+    }
+}
+
+static void video_drawIconGrid(SDL_Surface *dst, int cx, int cy, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    // 2x2 mini rounded squares (12x12 total)
+    video_drawRoundedRectAlphaTo(dst, cx - 6, cy - 6, 5, 5, 1, r, g, b, a);
+    video_drawRoundedRectAlphaTo(dst, cx + 1, cy - 6, 5, 5, 1, r, g, b, a);
+    video_drawRoundedRectAlphaTo(dst, cx - 6, cy + 1, 5, 5, 1, r, g, b, a);
+    video_drawRoundedRectAlphaTo(dst, cx + 1, cy + 1, 5, 5, 1, r, g, b, a);
+}
+
+static void video_drawIconClock(SDL_Surface *dst, int cx, int cy, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    // Anti-aliased circular clock face ring (outer R=6.4, inner R=4.6)
+    const float rOut = 6.4f;
+    const float rIn = 4.6f;
+    for (int dy = -7; dy <= 7; ++dy) {
+        for (int dx = -7; dx <= 7; ++dx) {
+            float d = sqrtf((float) (dx * dx + dy * dy));
+            if (d > rOut + 0.6f || d < rIn - 0.6f) continue;
+            float covOut = (d <= rOut - 0.5f) ? 1.0f : (rOut + 0.5f - d);
+            float covIn = (d >= rIn + 0.5f) ? 1.0f : (d - (rIn - 0.5f));
+            float cov = covOut < covIn ? covOut : covIn;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            video_blendPixel(dst, cx + dx, cy + dy, r, g, b, video_clampAlpha((float) a * cov));
+        }
+    }
+    // Minute hand pointing up (12 o'clock) + hour hand pointing right (3 o'clock)
+    for (int dy = -3; dy <= 0; ++dy) {
+        video_blendPixel(dst, cx, cy + dy, r, g, b, a);
+        video_blendPixel(dst, cx - 1, cy + dy, r, g, b, (Uint8) ((a * 2) / 3));
+    }
+    for (int dx = 0; dx <= 3; ++dx) {
+        video_blendPixel(dst, cx + dx, cy, r, g, b, a);
+        video_blendPixel(dst, cx + dx, cy + 1, r, g, b, (Uint8) ((a * 2) / 3));
+    }
+}
+
+static void video_drawIconHeart(SDL_Surface *dst, int cx, int cy, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    // Symmetrical 13x12 crisp heart: two upper lobes + tapered lower triangle
+    video_drawCircleAlpha(dst, cx - 3, cy - 2, 3.1f, r, g, b, a);
+    video_drawCircleAlpha(dst, cx + 3, cy - 2, 3.1f, r, g, b, a);
+    for (int dy = -1; dy <= 6; ++dy) {
+        float t = (float) (dy + 1) / 7.0f;
+        int halfW = (int) lroundf(6.0f * (1.0f - t));
+        if (halfW < 0) halfW = 0;
+        video_fillHLineAlpha(dst, cx - halfW, cx + halfW + 1, cy + dy, r, g, b, a);
+    }
+}
+
+static void video_drawIconPlay(SDL_Surface *dst, int cx, int cy, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    // Bold right-pointing play triangle (optically centered)
+    for (int dy = -5; dy <= 5; ++dy) {
+        int span = (int) lroundf(9.0f * (1.0f - fabsf((float) dy) / 5.5f));
+        if (span < 1) span = 1;
+        video_fillHLineAlpha(dst, cx - 4, cx - 4 + span, cy + dy, r, g, b, a);
+    }
+}
+
+void video_drawShelfPills(VideoShelfId activeShelf, const bool available[VIDEO_SHELF_COUNT]) {
+    if (appSurface == NULL || available == NULL) return;
+
+    VideoShelfId visible[VIDEO_SHELF_COUNT];
+    int visibleCount = 0;
+    for (int i = 0; i < VIDEO_SHELF_COUNT; ++i) {
+        if (available[i]) {
+            visible[visibleCount++] = (VideoShelfId) i;
+        }
+    }
+    if (visibleCount <= 1) {
+        return;
+    }
+
+    const int pillW = 38;
+    const int pillH = 26;
+    const int pillR = 13;
+    const int gap = 8;
+    const int chevronPad = 20;
+    const int pillY = 10;
+    const int centerX = appSurface->w / 2;
+
+    int pillsW = visibleCount * pillW + (visibleCount - 1) * gap;
+    int trayW = pillsW + chevronPad * 2;
+    int trayH = pillH + 6;
+    int trayX = centerX - trayW / 2;
+    int trayY = pillY - 3;
+    int trayR = trayH / 2;
+
+    // Soft drop shadow + frosted dark-purple pill tray + subtle hairline rim
+    video_drawRoundedRectAlphaTo(appSurface, trayX - 1, trayY + 2, trayW + 2, trayH + 1, trayR + 1, 8, 2, 18, 95);
+    video_drawRoundedRectAlphaTo(appSurface, trayX, trayY, trayW, trayH, trayR, 26, 11, 44, 212);
+    video_drawRoundedBorderHollow(appSurface, trayX + 1, trayY + 1, trayW - 2, trayH - 2, trayR - 1, 1,
+                                  145, 125, 175, 90);
+
+    // Subtle L1 / R1 edge chevron hints
+    int cy = pillY + pillH / 2;
+    video_drawChevron(appSurface, trayX + 10, cy, -1, 220, 210, 238, 175);
+    video_drawChevron(appSurface, trayX + trayW - 11, cy, 1, 220, 210, 238, 175);
+
+    int startX = centerX - pillsW / 2;
+    for (int slot = 0; slot < visibleCount; ++slot) {
+        VideoShelfId id = visible[slot];
+        int px = startX + slot * (pillW + gap);
+        int icx = px + pillW / 2;
+        bool isActive = (id == activeShelf);
+
+        Uint8 ir, ig, ib, ia;
+        if (isActive) {
+            video_drawRoundedRectAlphaTo(appSurface, px, pillY, pillW, pillH, pillR, 255, 186, 0, 255);
+            video_drawRoundedBorderHollow(appSurface, px + 1, pillY + 1, pillW - 2, pillH - 2, pillR - 1, 1,
+                                          255, 232, 140, 170);
+            ir = 37;
+            ig = 16;
+            ib = 58;
+            ia = 255;
+        } else {
+            video_drawRoundedRectAlphaTo(appSurface, px, pillY, pillW, pillH, pillR, 52, 26, 82, 175);
+            ir = 235;
+            ig = 228;
+            ib = 245;
+            ia = 235;
+        }
+
+        switch (id) {
+            case VIDEO_SHELF_ALL:
+                video_drawIconGrid(appSurface, icx, cy, ir, ig, ib, ia);
+                break;
+            case VIDEO_SHELF_RECENT:
+                video_drawIconClock(appSurface, icx, cy, ir, ig, ib, ia);
+                break;
+            case VIDEO_SHELF_FAVORITES:
+                video_drawIconHeart(appSurface, icx, cy, ir, ig, ib, ia);
+                break;
+            case VIDEO_SHELF_IN_PROGRESS:
+                video_drawIconPlay(appSurface, icx, cy, ir, ig, ib, ia);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// --- Modal / overlay drawing primitives ---
+
+SDL_Surface *video_getAppSurface(void) {
+    return appSurface;
+}
+
+void video_clearAppSurface(Uint8 r, Uint8 g, Uint8 b) {
+    if (appSurface == NULL) return;
+    SDL_FillRect(appSurface, NULL, SDL_MapRGB(appSurface->format, r, g, b));
+}
+
+void video_drawRoundedRectAlpha(int x, int y, int w, int h, int radius,
+                                Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    video_drawRoundedRectAlphaTo(appSurface, x, y, w, h, radius, r, g, b, a);
+}
+
+void video_drawRoundedBorderAlpha(int x, int y, int w, int h, int radius, int thickness,
+                                  Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    video_drawRoundedBorderHollow(appSurface, x, y, w, h, radius, thickness, r, g, b, a);
+}
+
+void video_drawTextLeft(const char *text, TTF_Font *font, SDL_Color color, int x, int y) {
+    video_writeFontTo(appSurface, text, font, color, x, y, SDL_ALIGN_LEFT);
+}
+
+void video_drawTextRight(const char *text, TTF_Font *font, SDL_Color color, int rightX, int y) {
+    video_writeFontTo(appSurface, text, font, color, rightX, y, SDL_ALIGN_RIGHT);
+}
+
+void video_drawTextCenter(const char *text, TTF_Font *font, SDL_Color color, int centerX, int y) {
+    video_writeFontTo(appSurface, text, font, color, centerX, y, SDL_ALIGN_CENTER);
 }
 
 // --- Lifted active card rendering (Apple TV / Switch ~5% cozy pop) ---
@@ -741,12 +933,12 @@ static void video_drawLiftedFocusCardTo(SDL_Surface *dst, int x, int y, int w, i
     // Deeper elevation shadow underneath the lifted card
     if (lift > 0.05f) {
         Uint8 shA = video_clampAlpha(125.0f * lift);
-        video_drawRoundedRectAlpha(dst, lx - 4, ly + 7, lw + 8, lh + 4,
-                                   CARD_CORNER_RADIUS + 4, 8, 2, 18, shA);
+        video_drawRoundedRectAlphaTo(dst, lx - 4, ly + 7, lw + 8, lh + 4,
+                                     CARD_CORNER_RADIUS + 4, 8, 2, 18, shA);
     }
     // Rounded golden border (+ breathing halo if active) + solid golden corner backing so lifted corners never show dark slivers
     video_drawFocusBorderTo(dst, lx, ly, lw, lh, glowIntensity);
-    video_drawRoundedRectAlpha(dst, lx, ly, lw, lh, CARD_CORNER_RADIUS, 255, 186, 0, 255);
+    video_drawRoundedRectAlphaTo(dst, lx, ly, lw, lh, CARD_CORNER_RADIUS, 255, 186, 0, 255);
     // Scaled lifted card cover with crisp rounded corners
     if (focusCardSurface != NULL && focusCardValid) {
         video_blitSurfaceRounded(focusCardSurface, dst, lx, ly, lw, lh, CARD_CORNER_RADIUS + 2);
@@ -890,10 +1082,10 @@ static void video_showToast(void) {
     int pillY = (int) lroundf(-38.0f + 44.0f * s); // glides smoothly to y = 6 (cleanly covers top chevron)
 
     // Soft drop shadow + translucent dark purple pill + warm golden hairline
-    video_drawRoundedRectAlpha(screen, pillX - 2, pillY + 3, pillW + 4, pillH + 2, 17,
-                               8, 2, 18, video_clampAlpha(105.0f * s));
-    video_drawRoundedRectAlpha(screen, pillX, pillY, pillW, pillH, 17,
-                               32, 14, 52, video_clampAlpha(232.0f * s));
+    video_drawRoundedRectAlphaTo(screen, pillX - 2, pillY + 3, pillW + 4, pillH + 2, 17,
+                                 8, 2, 18, video_clampAlpha(105.0f * s));
+    video_drawRoundedRectAlphaTo(screen, pillX, pillY, pillW, pillH, 17,
+                                 32, 14, 52, video_clampAlpha(232.0f * s));
     video_drawRoundedBorderHollow(screen, pillX + 1, pillY + 1, pillW - 2, pillH - 2, 16, 2,
                                   255, 186, 0, video_clampAlpha(220.0f * s));
 
@@ -968,7 +1160,7 @@ static void video_showEqualizer(void) {
         if (barH > eqMaxH) barH = eqMaxH;
         int bx = eqPosX + i * 7;
         int by = eqPosY + (eqMaxH - barH);
-        video_drawRoundedRectAlpha(screen, bx, by, 4, barH, 2, 255, 186, 0, 235);
+        video_drawRoundedRectAlphaTo(screen, bx, by, 4, barH, 2, 255, 186, 0, 235);
     }
 }
 
@@ -1343,6 +1535,20 @@ void video_applyToVideo(void) {
         }
     }
     video_presentFrame();
+}
+
+void video_presentModal(void) {
+    if (!video_hasOutput() || appSurface == NULL) return;
+    if (!hal_display_isEnabled()) {
+#ifdef PLATFORM_MIYOOMINI
+        fbWasScreenOff = true;
+#endif
+        textureFullUploadNeeded = true;
+        return;
+    }
+    SDL_BlitSurface(appSurface, NULL, screen, NULL);
+    video_presentSurface(NULL);
+    textureFullUploadNeeded = true;
 }
 
 void video_refreshHud(void) {
